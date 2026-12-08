@@ -2,23 +2,26 @@ import { pc, ent, walkTree } from '../world/engine.js';
 import { GRID, TILE, HALF } from './terrain.js';
 import { ballisticVelocity } from './shots.js';
 import { clamp, lerp } from '../core/util.js';
-import { MOBS, HIT_ZONES, ZONES } from './config.js';
+import { MOBS, HIT_ZONES, ZONES, PLAYER } from './config.js';
 import { rayVsSphere } from './solids.js';
 import { MobBaker } from './bake.js';
 
 // Mobs: every beast of a mission, its AI, hit registration, reactions and death.
 //
 // Hit volumes. At spawn every part node of the model becomes volumes that follow the node
-// (and so every pose, lunge, rear and head turn): each mesh node is cut into slabs along its
-// longest side, each the oriented box of the triangles in it (body, legs, shins, arms, tail,
-// quills…); `head` and `jaw` slabs count as head shots; `armor_*` are boxes with health;
-// `weak_*` are their drawn box plus a sphere of at least HIT_ZONES.weakMin (0.25 m) or
-// weakMinBoss (0.4 m). A ray takes the first box it enters; a plate wins if it is entered no
-// deeper than ARMOR_TOL behind that. A sore counts where its own triangles are the first thing
-// drawn, or where a visible part of it lies within a ring around the ray that makes it at least
-// the minimum sphere wide (_soreHit); a sore under a live plate only where it shows past it.
-// `MOBS[id].hitBoxes[node]` replaces a node's box (model space, scale 1) where the mesh is
-// misleading (the Tusker's head includes its tusks).
+// (and so every pose, lunge, rear and head turn): each mesh node is cut into a few boxes that
+// hug its triangles (fitBoxes: slabs along its longest side, then cuts where they save the most
+// air — body, legs, shins, arms, tail, quills…); `head` and `jaw` boxes count as head shots;
+// `armor_*` are boxes with health; `weak_*` are their drawn box plus a sphere of at least
+// HIT_ZONES.weakMin (0.25 m) or weakMinBoss (0.4 m). A ray takes the first box it enters; the
+// head wins where its own surface is drawn (within HEAD_TOL) behind the air of a body box; a
+// plate wins if it is entered no deeper than ARMOR_TOL behind the first box. A sore counts where
+// its own triangles are the first thing drawn, or where a visible part of it, about as deep as
+// the surface the shot lands on, lies within a ring around the ray that makes it at least the
+// minimum sphere wide (_soreHit); a sore under a live plate only where it shows past it.
+// `MOBS[id].hitBoxes[node]` replaces a node's boxes (model space, scale 1) where the mesh is
+// misleading: the Tusker's head node carries its tusks, so only its skull boxes are head and the
+// tusks are body boxes of their own.
 // Node names read: head, jaw, leg_<fl|fr|bl|br|ml|mr>, shin_<..> (child of a leg, bends),
 // arm_l/r, body|torso (rearing pivot), sway_tail, sway_quills, muzzle, weak_*, armor_*, glow_*,
 // spinZ_*.
@@ -53,17 +56,38 @@ var LEG_PHASE = {
   mr: 0.8,
 };
 // Share of a wind-up during which the beast still follows its target; then the aim is locked.
-var BITE_LOCK = 0.68;
+// A bite locks at half its wind-up: a 0.5 s snarl leaves 0.25 s to step out of the jaws, about
+// 1.2 m at walking speed, more than the jaws' reach (BITE_JAWS + the player's radius, 0.93 m).
+var BITE_LOCK = 0.5;
 var AIM_LOCK = 0.72;
-// A bite hurts actors within this radius (plus the actor's own) of where the jaws close.
+// A bite hurts actors within this radius (plus the actor's own) of where the jaws close; the
+// small beasts' (not elites or bosses) jaws are BITE_JAWS_SMALL.
 var BITE_JAWS = 0.55;
+var BITE_JAWS_SMALL = 0.42;
 // Feet more than this above the beast's own ground clear a slam (a jump near its apex does).
 var SLAM_CLEAR = 1.1;
+// A slam's ring is never bigger than a player who starts walking SLAM_REACT s into the wind-up can
+// leave (with SLAM_SPARE m to spare): close in on a boss and the walk out still works.
+var SLAM_REACT = 0.3;
+var SLAM_SPARE = 1.2;
+// A mortar volley: the first shell lands where the target stood at launch (no lead), the rest on a
+// ring MORTAR_RING x the blast radius around it, leaving a MORTAR_GAP (radians) opening to one side
+// of the line from the beast: standing still costs about one shell, walking out the gap none.
+var MORTAR_RING = 1.15;
+var MORTAR_GAP = 1.75;
+// Lead of a single spit, in shares of its flight time.
+var SPIT_LEAD = 0.3;
 // Hit acceptance behind the first body surface (metres).
 // Smallest ring (metres) around a ray in which a visible sore still counts (see _soreHit).
 var SORE_SLACK = 0.1;
 var SORE_SLACK_BOSS = 0.16;
+// How much deeper than the surface the shot lands on a sore seen by the ring may lie (plus the ring).
+var SORE_DEPTH = 0.12;
+var SEAL = 0.025;
+var SEAL_DEPTH = 0.3;
 var ARMOR_TOL = 0.15;
+// A head surface this close behind what the ray meets first (fur, a mane) still takes the shot.
+var HEAD_TOL = 0.15;
 // How far behind the first box an exact triangle check may still find a sore or plate in the open.
 var OPEN_DEPTH = 3;
 // Knock-back: largest change of speed from one hit, and how much faster than its run a beast
@@ -72,6 +96,8 @@ var KNOCK_HIT = 4;
 var KNOCK_OVER = 4.5;
 // Pack and summon beasts climb out of the ground for this long (hittable all the while).
 var SPAWN_RISE = 0.45;
+// Hit flash: the struck part's soft additive lift (emissive intensity), how long, and how often.
+var HIT_FLASH = { glow: 0.3, time: 0.035, every: 0.12 };
 var CORPSE_TUMBLE = 1.05;
 var CORPSE_SINK = 0.7;
 var BOSS_DEATH = 2.4;
@@ -135,11 +161,157 @@ function meshBox(node) {
   }
   return min ? { min: min, max: max } : null;
 }
-// A part's mesh cut into slabs along its longest side (about 0.45 m each, up to 5), each the box
-// of the triangles inside it: a tapering spire, a mound or a long body is hit where it is drawn,
-// not in the air of one big box around it. Shared meshes share the result.
+// A part's mesh as a few boxes that hug its triangles: first cut into slabs along its longest side
+// (about 0.45 m each, up to 5), then boxes are cut in two where that saves the most volume, while a
+// cut leaves at most FIT_KEEP of a box's volume, up to FIT_MAX boxes for a small part and
+// FIT_MAX_BIG for a big one.
+// A tapering spire, a mound, a thin crab leg or the tree on the Snapper's shell is hit where it is
+// drawn, not in the air of one big box around it. Shared meshes share the result.
 var SLAB = 0.45;
+var FIT_MAX = 6;
+var FIT_MAX_BIG = 24;
+var FIT_KEEP = 0.8;
+var FIT_MIN = 0.1;
 var slabCache = new WeakMap();
+// The triangles (node space) of a part as pieces to cut, optionally only those `keep(tris, i)` accepts.
+// A piece is a convex polygon (flat x, y, z list) with its bounds.
+function piecesOf(pts) {
+  const lo = [1e9, 1e9, 1e9],
+    hi = [-1e9, -1e9, -1e9];
+  for (let i = 0; i < pts.length; i += 3) {
+    for (let k = 0; k < 3; k++) {
+      if (pts[i + k] < lo[k]) lo[k] = pts[i + k];
+      if (pts[i + k] > hi[k]) hi[k] = pts[i + k];
+    }
+  }
+  return { pts: pts, lo: lo, hi: hi };
+}
+function triBounds(tris, keep) {
+  const out = [];
+  for (let i = 0; i < tris.length; i += 9) {
+    if (keep && !keep(tris, i)) continue;
+    out.push(piecesOf(Array.prototype.slice.call(tris, i, i + 9)));
+  }
+  return out;
+}
+// The part of a convex polygon on one side of the plane `axis = at` (keepAbove: the side above).
+function clipPoly(pts, axis, at, keepAbove) {
+  const out = [],
+    n = pts.length / 3;
+  for (let i = 0; i < n; i++) {
+    const a = i * 3,
+      b = ((i + 1) % n) * 3,
+      da = keepAbove ? pts[a + axis] - at : at - pts[a + axis],
+      db = keepAbove ? pts[b + axis] - at : at - pts[b + axis];
+    if (da >= 0) out.push(pts[a], pts[a + 1], pts[a + 2]);
+    if ((da >= 0) !== (db >= 0)) {
+      const f = da / (da - db);
+      out.push(pts[a] + (pts[b] - pts[a]) * f, pts[a + 1] + (pts[b + 1] - pts[a + 1]) * f, pts[a + 2] + (pts[b + 2] - pts[a + 2]) * f);
+    }
+  }
+  return out;
+}
+function boundOf(pieces) {
+  const box = { min: [1e9, 1e9, 1e9], max: [-1e9, -1e9, -1e9] };
+  for (const piece of pieces) {
+    for (let k = 0; k < 3; k++) {
+      if (piece.lo[k] < box.min[k]) box.min[k] = piece.lo[k];
+      if (piece.hi[k] > box.max[k]) box.max[k] = piece.hi[k];
+    }
+  }
+  return box;
+}
+// Volume with a floor on each side, so a flat plate still counts as something.
+var boxVol = (box) => Math.max(0.04, box.max[0] - box.min[0]) * Math.max(0.04, box.max[1] - box.min[1]) * Math.max(0.04, box.max[2] - box.min[2]);
+// Pieces cut to `from`…`to` along an axis (a triangle that crosses a cut is clipped to each side).
+function cutPieces(pieces, axis, from, to) {
+  const out = [];
+  for (const piece of pieces) {
+    if (piece.hi[axis] < from || piece.lo[axis] > to) continue;
+    if (piece.lo[axis] >= from && piece.hi[axis] <= to) {
+      out.push(piece);
+      continue;
+    }
+    let pts = piece.pts;
+    if (piece.lo[axis] < from) pts = clipPoly(pts, axis, from, true);
+    if (pts.length && piece.hi[axis] > to) pts = clipPoly(pts, axis, to, false);
+    if (pts.length >= 3) out.push(piecesOf(pts));
+  }
+  return out;
+}
+// A box cut in two at a quarter, the middle or three quarters of each side that is long enough,
+// best (least volume) first.
+var CUTS = [0.25, 0.5, 0.75];
+function splitLeaf(leaf) {
+  const out = [];
+  for (let k = 0; k < 3; k++) {
+    const lo = leaf.box.min[k],
+      hi = leaf.box.max[k];
+    if (hi - lo < FIT_MIN) continue;
+    for (const f of CUTS) {
+      const at = lo + (hi - lo) * f,
+        a = cutPieces(leaf.pieces, k, lo, at),
+        b = cutPieces(leaf.pieces, k, at, hi);
+      if (!a.length || !b.length) continue;
+      const boxA = boundOf(a),
+        boxB = boundOf(b);
+      out.push({ vol: boxVol(boxA) + boxVol(boxB), a: { pieces: a, box: boxA }, b: { pieces: b, box: boxB } });
+    }
+  }
+  return out.sort((p, q) => p.vol - q.vol);
+}
+// The cut worth making in a box, or null: the best single cut if it leaves at most FIT_KEEP of the
+// volume; else (a thin spike on a broad body, where either half still holds a tall box) the cut
+// whose halves, each cut once more, would.
+function bestCut(leaf) {
+  const vol = boxVol(leaf.box),
+    splits = splitLeaf(leaf);
+  if (!splits.length) return null;
+  if (splits[0].vol <= vol * FIT_KEEP) {
+    return { a: splits[0].a, b: splits[0].b, save: vol - splits[0].vol };
+  }
+  let deep = null;
+  for (const split of splits.slice(0, 3)) {
+    let after = 0;
+    for (const child of [split.a, split.b]) {
+      const next = splitLeaf(child)[0];
+      after += next ? Math.min(next.vol, boxVol(child.box)) : boxVol(child.box);
+    }
+    if (after <= vol * FIT_KEEP && (!deep || after < deep.after)) deep = { after: after, split: split };
+  }
+  return deep ? { a: deep.split.a, b: deep.split.b, save: (vol - deep.after) / 2 } : null;
+}
+function fitBoxes(pieces, maxBoxes = 0) {
+  if (!pieces.length) {
+    return [];
+  }
+  const whole = boundOf(pieces),
+    ext = [whole.max[0] - whole.min[0], whole.max[1] - whole.min[1], whole.max[2] - whole.min[2]];
+  // Big parts (a boss's shell with a tree on it) get more boxes than a leg.
+  maxBoxes = maxBoxes || clamp(Math.round(FIT_MAX + 1.6 * (ext[0] + ext[1] + ext[2])), FIT_MAX, FIT_MAX_BIG);
+  const axis = ext[0] >= ext[1] && ext[0] >= ext[2] ? 0 : ext[1] >= ext[2] ? 1 : 2,
+    count = clamp(Math.round(ext[axis] / SLAB), 1, Math.min(5, maxBoxes)),
+    step = ext[axis] / count,
+    leaves = [];
+  for (let s = 0; s < count; s++) {
+    const from = whole.min[axis] + s * step,
+      cut = cutPieces(pieces, axis, from, s === count - 1 ? whole.max[axis] : from + step);
+    if (cut.length) {
+      leaves.push({ pieces: cut, box: boundOf(cut) });
+    }
+  }
+  // The cut that saves the most volume goes first, until none saves enough or the boxes run out.
+  while (leaves.length < maxBoxes) {
+    let leaf = null;
+    for (const other of leaves) {
+      if (other.cut === undefined) other.cut = bestCut(other);
+      if (other.cut && (!leaf || other.cut.save > leaf.cut.save)) leaf = other;
+    }
+    if (!leaf) break;
+    leaves.splice(leaves.indexOf(leaf), 1, leaf.cut.a, leaf.cut.b);
+  }
+  return leaves.map((leaf) => leaf.box);
+}
 function slabBoxes(node) {
   const whole = meshBox(node);
   if (!whole) {
@@ -150,56 +322,8 @@ function slabBoxes(node) {
   if (cached) {
     return cached;
   }
-  const ext = [whole.max[0] - whole.min[0], whole.max[1] - whole.min[1], whole.max[2] - whole.min[2]],
-    axis = ext[0] >= ext[1] && ext[0] >= ext[2] ? 0 : ext[1] >= ext[2] ? 1 : 2,
-    count = clamp(Math.round(ext[axis] / SLAB), 1, 5);
-  let boxes = [whole];
-  if (count > 1) {
-    const step = ext[axis] / count,
-      slabs = [];
-    for (let i = 0; i < count; i++) {
-      slabs.push({ min: [1e9, 1e9, 1e9], max: [-1e9, -1e9, -1e9] });
-    }
-    let triangles = 0;
-    for (const meshInst of node.render.meshInstances) {
-      const mesh = meshInst.mesh;
-      if (!mesh || !mesh.getPositions) continue;
-      const pos = [],
-        idx = [];
-      try {
-        mesh.getPositions(pos);
-        mesh.getIndices(idx);
-      } catch (err) {
-        continue;
-      }
-      const n = idx.length || pos.length / 3;
-      for (let i = 0; i + 2 < n; i += 3) {
-        const a = (idx.length ? idx[i] : i) * 3,
-          b = (idx.length ? idx[i + 1] : i + 1) * 3,
-          c = (idx.length ? idx[i + 2] : i + 2) * 3,
-          lo = [Math.min(pos[a], pos[b], pos[c]), Math.min(pos[a + 1], pos[b + 1], pos[c + 1]), Math.min(pos[a + 2], pos[b + 2], pos[c + 2])],
-          hi = [Math.max(pos[a], pos[b], pos[c]), Math.max(pos[a + 1], pos[b + 1], pos[c + 1]), Math.max(pos[a + 2], pos[b + 2], pos[c + 2])],
-          first = clamp(Math.floor((lo[axis] - whole.min[axis]) / step), 0, count - 1),
-          last = clamp(Math.floor((hi[axis] - whole.min[axis]) / step), 0, count - 1);
-        triangles++;
-        for (let s = first; s <= last; s++) {
-          const slab = slabs[s],
-            from = whole.min[axis] + s * step,
-            to = from + step;
-          for (let k = 0; k < 3; k++) {
-            const kLo = k === axis ? Math.max(lo[k], from) : lo[k],
-              kHi = k === axis ? Math.min(hi[k], to) : hi[k];
-            if (kLo < slab.min[k]) slab.min[k] = kLo;
-            if (kHi > slab.max[k]) slab.max[k] = kHi;
-          }
-        }
-      }
-    }
-    const used = slabs.filter((slab) => slab.min[0] <= slab.max[0]);
-    if (triangles && used.length) {
-      boxes = used;
-    }
-  }
+  const fitted = fitBoxes(triBounds(nodeTris(node))),
+    boxes = fitted.length ? fitted : [whole];
   if (key) {
     slabCache.set(key, boxes);
   }
@@ -356,6 +480,8 @@ class Mobs {
     this.onHitReact = null;
     this.flow = null;
     this.flowT = 0;
+    // Where shells and globs in flight will land ({ x, z, r, until }): telegraphs the squad reads.
+    this.landing = [];
     // The one result object of rayHit: copy what you need before the next call.
     this._hit = {
       mob: null,
@@ -372,21 +498,24 @@ class Mobs {
     this.stamp = 1;
     this.baker = new MobBaker(engine);
   }
-  _flashMat(color) {
-    if (this._flashMats[color]) {
-      return this._flashMats[color];
+  // Additive overlays. Tells (a bite's hot flash, fuses, quills) are strong; hit flashes are a
+  // soft lift (HIT_FLASH.glow) that keeps the beast's shading and form.
+  _flashMat(color, soft = false) {
+    const key = soft ? color + '_hit' : color;
+    if (this._flashMats[key]) {
+      return this._flashMats[key];
     }
     const mat = new pc.StandardMaterial();
     mat.useLighting = false;
     mat.useFog = false;
     mat.diffuse = new pc.Color(0, 0, 0);
     mat.emissive = new pc.Color().fromString(color);
-    mat.emissiveIntensity = 1.6;
+    mat.emissiveIntensity = soft ? HIT_FLASH.glow : 1.6;
     mat.blendType = pc.BLEND_ADDITIVE;
     mat.depthWrite = false;
-    mat.opacity = 0.85;
+    mat.opacity = soft ? 0.4 : 0.85;
     mat.update();
-    return (this._flashMats[color] = mat);
+    return (this._flashMats[key] = mat);
   }
   clear() {
     for (const mob of this.list) {
@@ -403,6 +532,7 @@ class Mobs {
       }
     }
     this.corpses.length = 0;
+    this.landing.length = 0;
     this.flow = null;
   }
   get alive() {
@@ -565,44 +695,70 @@ class Mobs {
       seenMats = /* @__PURE__ */ new Set(),
       overrides = def.hitBoxes || null,
       modelWorld = mob.model.getWorldTransform(),
-      boxOf = (node) => {
-        const own = overrides && overrides[node.name];
-        if (own) {
-          // Model space (scale 1) → node space.
-          _tmpMat.copy(node.getWorldTransform()).invert();
-          _tmpMat2.mul2(_tmpMat, modelWorld);
-          const min = [1e9, 1e9, 1e9],
-            max = [-1e9, -1e9, -1e9];
-          for (let c = 0; c < 8; c++) {
-            _tmpVec.set(c & 1 ? own[3] : own[0], c & 2 ? own[4] : own[1], c & 4 ? own[5] : own[2]);
-            _tmpMat2.transformPoint(_tmpVec, _tmpVec);
-            min[0] = Math.min(min[0], _tmpVec.x);
-            min[1] = Math.min(min[1], _tmpVec.y);
-            min[2] = Math.min(min[2], _tmpVec.z);
-            max[0] = Math.max(max[0], _tmpVec.x);
-            max[1] = Math.max(max[1], _tmpVec.y);
-            max[2] = Math.max(max[2], _tmpVec.z);
-          }
-          return [{ min: min, max: max }];
+      // A box given in model space (scale 1) as the node-space bounds of its corners.
+      toNode = (node, own) => {
+        _tmpMat.copy(node.getWorldTransform()).invert();
+        _tmpMat2.mul2(_tmpMat, modelWorld);
+        const min = [1e9, 1e9, 1e9],
+          max = [-1e9, -1e9, -1e9];
+        for (let c = 0; c < 8; c++) {
+          _tmpVec.set(c & 1 ? own[3] : own[0], c & 2 ? own[4] : own[1], c & 4 ? own[5] : own[2]);
+          _tmpMat2.transformPoint(_tmpVec, _tmpVec);
+          min[0] = Math.min(min[0], _tmpVec.x);
+          min[1] = Math.min(min[1], _tmpVec.y);
+          min[2] = Math.min(min[2], _tmpVec.z);
+          max[0] = Math.max(max[0], _tmpVec.x);
+          max[1] = Math.max(max[1], _tmpVec.y);
+          max[2] = Math.max(max[2], _tmpVec.z);
         }
-        return isMeshNode(node) ? slabBoxes(node) : [];
+        return { min: min, max: max };
       },
-      // One volume per slab of the node; the slabs share the node's cached inverse transform.
+      // The node's boxes with their kind: its fitted slabs, or its entry in MOBS[id].hitBoxes —
+      // [x0, y0, z0, x1, y1, z1] boxes of the node's own kind, and `{ clip: [...], kind, max }`:
+      // the node's triangles whose centre lies in `clip`, fitted as up to `max` boxes of `kind`
+      // (the Tusker's tusks). Model space, scale 1.
+      boxesOf = (node, kind) => {
+        const own = overrides && overrides[node.name];
+        if (!own) {
+          return (isMeshNode(node) ? slabBoxes(node) : []).map((box) => ({ box: box, kind: kind }));
+        }
+        const out = [];
+        for (const entry of typeof own[0] === 'number' ? [own] : own) {
+          if (Array.isArray(entry)) {
+            out.push({ box: toNode(node, entry), kind: kind });
+          } else if (entry && entry.clip && isMeshNode(node)) {
+            const clip = toNode(node, entry.clip),
+              inside = (tris, i) =>
+                pointBoxDist(
+                  [(tris[i] + tris[i + 3] + tris[i + 6]) / 3, (tris[i + 1] + tris[i + 4] + tris[i + 7]) / 3, (tris[i + 2] + tris[i + 5] + tris[i + 8]) / 3],
+                  clip.min,
+                  clip.max,
+                ) === 0;
+            for (const box of fitBoxes(triBounds(nodeTris(node), inside), entry.max || 0)) {
+              out.push({ box: box, kind: entry.kind || kind });
+            }
+          }
+        }
+        return out;
+      },
+      // One volume per box of the node; the boxes share the node's cached inverse transform.
       addVol = (node, kind) => {
         const cache = {
-          n: node,
-          inv: new Float32Array(16),
-          st: 0,
-        };
-        for (const box of boxOf(node)) {
+            n: node,
+            inv: new Float32Array(16),
+            st: 0,
+          },
+          added = boxesOf(node, kind);
+        for (const entry of added) {
           parts.vols.push({
             n: node,
-            kind: kind,
-            min: box.min,
-            max: box.max,
+            kind: entry.kind,
+            min: entry.box.min,
+            max: entry.box.max,
             c: cache,
           });
         }
+        return added;
       },
       makeZone = (node, key, kind) => {
         if (!isMeshNode(node)) {
@@ -659,7 +815,18 @@ class Mobs {
         parts.head = node;
         parts.headRest = node.getLocalEulerAngles().clone();
         parts.headZone = makeZone(node, 'head', 'head');
-        addVol(node, 'head');
+        const added = addVol(node, 'head');
+        if (parts.headZone && overrides && overrides.head) {
+          // The aim point and size of a head whose boxes are given: the head boxes, not the whole mesh.
+          const own = boundOf(added.filter((entry) => entry.kind === 'head').map((entry) => ({ lo: entry.box.min, hi: entry.box.max })));
+          if (own.min[0] <= own.max[0]) {
+            const zone = parts.headZone;
+            zone.min = own.min;
+            zone.max = own.max;
+            zone.c.set((own.min[0] + own.max[0]) / 2, (own.min[1] + own.max[1]) / 2, (own.min[2] + own.max[2]) / 2);
+            zone.r = ((own.max[0] - own.min[0] + own.max[1] - own.min[1] + own.max[2] - own.min[2]) / 6) * scale;
+          }
+        }
       } else if (nodeName === 'jaw') {
         parts.jaw = node;
         parts.jawRest = node.getLocalEulerAngles().clone();
@@ -787,6 +954,8 @@ class Mobs {
   }
   _flashes(mob) {
     mob.flashMis = [];
+    // The overlay of each part node, so a hit can light just the part it struck.
+    mob.flashParts = new Map();
     const mat = this._flashMat('#fff3c4'),
       nodes = [];
     walkTree(mob.model, (node) => {
@@ -814,11 +983,20 @@ class Mobs {
         meshInst.visible = false;
       }
       mob.flashMis.push(...flashMis);
+      mob.flashParts.set(node, flashMis);
     }
   }
-  _flash(mob, color = '#fff3c4', time = 0.07) {
-    const mat = this._flashMat(color);
-    for (const meshInst of mob.flashMis) {
+  // Light the beast (or one part node of it) with an overlay for `time` seconds; `soft` is a hit's
+  // light lift, otherwise a strong tell.
+  _flash(mob, color = '#fff3c4', time = 0.07, node = null, soft = false) {
+    const mat = this._flashMat(color, soft),
+      only = node && mob.flashParts ? mob.flashParts.get(node) : null;
+    if (only) {
+      for (const meshInst of mob.flashMis) {
+        meshInst.visible = false;
+      }
+    }
+    for (const meshInst of only || mob.flashMis) {
       meshInst.material = mat;
       meshInst.visible = true;
     }
@@ -829,6 +1007,24 @@ class Mobs {
     for (const meshInst of mob.flashMis) {
       meshInst.visible = false;
     }
+  }
+  // The part node nearest to a point on the beast (the one a shot struck).
+  _partAt(mob, x, y, z) {
+    let best = null,
+      bestD = 1 / 0;
+    const p = [0, 0, 0];
+    for (const vol of mob.parts.vols) {
+      const inv = this._inv(vol.c);
+      p[0] = inv[0] * x + inv[4] * y + inv[8] * z + inv[12];
+      p[1] = inv[1] * x + inv[5] * y + inv[9] * z + inv[13];
+      p[2] = inv[2] * x + inv[6] * y + inv[10] * z + inv[14];
+      const d = pointBoxDist(p, vol.min, vol.max);
+      if (d < bestD) {
+        bestD = d;
+        best = vol.n;
+      }
+    }
+    return best;
   }
   zonePos(mob, zone, out = new pc.Vec3()) {
     return zone.n.getWorldTransform().transformPoint(zone.c, out);
@@ -863,21 +1059,72 @@ class Mobs {
         return false;
       }
     }
-    return true;
+    return !this._soreInFront(t, ox, oy, oz, dirX, dirY, dirZ);
+  }
+  // A sore seen through a crack: if rays SEAL m to both sides of the shot (left and right, or above
+  // and below) meet something drawn more than SEAL_DEPTH in front of it (a recessed sore's own rim
+  // is closer than that), the shot slipped through a seam between two body pieces, and the sore on
+  // the far side does not count.
+  _sealed(entered, t, ox, oy, oz, dirX, dirY, dirZ) {
+    let ax = -dirZ,
+      az = dirX;
+    const len = Math.hypot(ax, az) || 1;
+    ax /= len;
+    az /= len;
+    const bx = dirY * az,
+      by = dirZ * ax - dirX * az,
+      bz = -dirY * ax,
+      shut = (u, v) => !this._openTo(entered, t - SEAL_DEPTH, null, ox + ax * u + bx * v, oy + by * v, oz + az * u + bz * v, dirX, dirY, dirZ);
+    // A crack is drawn on both sides of the shot; the edge of a leg or head in front only on one.
+    return !((shut(SEAL, 0) && shut(-SEAL, 0)) || (shut(0, SEAL) && shut(0, -SEAL)));
+  }
+  // Is another sore of the beast drawn on the ray before t? (A sore is no hit volume, so without
+  // this a far-side sore would show through the near one.) The beast and the sore being tested are
+  // set by rayHit.
+  _soreInFront(t, ox, oy, oz, dirX, dirY, dirZ) {
+    const mob = this._occMob;
+    if (!mob) return false;
+    for (const other of mob.parts.weak) {
+      if (other === this._occSelf || !other.alive || !isMeshNode(other.n)) continue;
+      if (rayVsLocalTris(this._inv(other), nodeTris(other.n), ox, oy, oz, dirX, dirY, dirZ, t - 0.005) >= 0) {
+        return true;
+      }
+    }
+    return false;
   }
   // Is an open sore honestly hit? Yes where its own triangles are the first thing drawn on the
   // ray; and, so small sores stay easy to hit (HIT_ZONES.weakMin), when a visible part of the
   // sore lies within a small ring around the ray (sampled with 12 offset rays). A sore hidden
   // under the skin (the croc's mouth with the jaw shut) is not visible, so the snout over it
   // never counts.
-  _soreHit(mob, weak, inv, entered, pad, ox, oy, oz, dirX, dirY, dirZ, maxT) {
+  _soreHit(mob, weak, inv, entered, pad, ox, oy, oz, dirX, dirY, dirZ, maxT, firstT = 1 / 0) {
     const soreTris = nodeTris(weak.n),
       tSore = rayVsLocalTris(inv, soreTris, ox, oy, oz, dirX, dirY, dirZ, maxT);
-    if (tSore >= 0 && this._openTo(entered, tSore, null, ox, oy, oz, dirX, dirY, dirZ)) {
+    if (tSore >= 0 && this._openTo(entered, tSore, null, ox, oy, oz, dirX, dirY, dirZ) && this._sealed(entered, tSore, ox, oy, oz, dirX, dirY, dirZ)) {
       return true;
     }
     const half = Math.min(weak.max[0] - weak.min[0], weak.max[1] - weak.min[1], weak.max[2] - weak.min[2]) * 0.5 * mob.sc,
       ring = clamp(weak.r - half, mob.def.boss ? SORE_SLACK_BOSS : SORE_SLACK, weak.r) + pad;
+    // The ring only forgives a near miss beside the sore: the sore must lie about as deep as the
+    // surface the shot itself lands on. A sore on the far side, seen under the belly or through a
+    // gap by a ring sample, never counts from the near side.
+    let surfT = 1 / 0;
+    const seen = this._seenNodes || (this._seenNodes = new Set());
+    seen.clear();
+    for (let i = 0; i < entered.length; i += 2) {
+      const vol = entered[i];
+      if (seen.has(vol.n)) continue;
+      seen.add(vol.n);
+      const t = rayVsLocalTris(this._inv(vol.c), nodeTris(vol.n), ox, oy, oz, dirX, dirY, dirZ, Math.min(maxT, surfT));
+      if (t >= 0) surfT = t;
+    }
+    for (const plate of mob.parts.armor) {
+      if (!plate.alive) continue;
+      const t = rayVsLocalTris(this._inv(plate), nodeTris(plate.n), ox, oy, oz, dirX, dirY, dirZ, Math.min(maxT, surfT));
+      if (t >= 0) surfT = t;
+    }
+    // A shot that meets nothing drawn: the first box it enters stands in for the surface.
+    maxT = Math.min(maxT, (surfT < 1 / 0 ? surfT : firstT) + SORE_DEPTH + ring);
     // Two axes across the ray.
     let ax = -dirZ,
       ay = 0,
@@ -928,7 +1175,33 @@ class Mobs {
         return false;
       }
     }
-    return true;
+    return !this._soreInFront(t, ox, oy, oz, dirX, dirY, dirZ);
+  }
+  // Where the ray first meets the drawn surface of a head node (head, jaw) inside one of its head
+  // boxes, behind the first box entered; -1 if it does not.
+  _headSurface(parts, entered, firstT, ox, oy, oz, dirX, dirY, dirZ, maxT) {
+    const tested = this._headNodes || (this._headNodes = new Set());
+    tested.clear();
+    let best = -1;
+    for (let i = 0; i < entered.length; i += 2) {
+      const vol = entered[i];
+      if (vol.kind !== 'head' || entered[i + 1] > firstT + OPEN_DEPTH || tested.has(vol.n)) continue;
+      tested.add(vol.n);
+      const inv = this._inv(vol.c),
+        t = rayVsLocalTris(inv, nodeTris(vol.n), ox, oy, oz, dirX, dirY, dirZ, best >= 0 ? best : maxT);
+      if (t < 0) continue;
+      const px = ox + dirX * t,
+        py = oy + dirY * t,
+        pz = oz + dirZ * t,
+        local = [inv[0] * px + inv[4] * py + inv[8] * pz + inv[12], inv[1] * px + inv[5] * py + inv[9] * pz + inv[13], inv[2] * px + inv[6] * py + inv[10] * pz + inv[14]];
+      for (const other of parts.vols) {
+        if (other.n === vol.n && other.kind === 'head' && pointBoxDist(local, other.min, other.max) < 0.01) {
+          best = t;
+          break;
+        }
+      }
+    }
+    return best;
   }
   // First beast along a ray, with the zone it was hit in. Returns the shared `_hit` or null.
   rayHit(ox, oy, oz, dirX, dirY, dirZ, maxDist, pad = 0, skip = null) {
@@ -942,6 +1215,8 @@ class Mobs {
       if (rayVsSphere(ox, oy, oz, dirX, dirY, dirZ, mob.x, mob.y + mob.boundY + mob.air, mob.z, mob.boundR + pad, bestT) < 0) continue;
       const parts = mob.parts,
         padLocal = pad / mob.sc;
+      this._occMob = mob;
+      this._occSelf = null;
       let firstT = 1 / 0,
         zone = 'body',
         part = null;
@@ -958,6 +1233,17 @@ class Mobs {
         }
       }
       let specT = 1 / 0;
+      // A head drawn behind the air of a body box still takes the shot: the ray meets the head's
+      // own surface, inside a head box, with nothing drawn more than HEAD_TOL in front of it (a
+      // neck or shoulder slab around the head in profile, the Blight Bear's mane over its skull).
+      if (zone !== 'head' && parts.headZone) {
+        const headT = this._headSurface(parts, entered, firstT, ox, oy, oz, dirX, dirY, dirZ, bestT);
+        if (headT >= 0 && this._openTo(entered, headT - HEAD_TOL, null, ox, oy, oz, dirX, dirY, dirZ)) {
+          specT = headT;
+          zone = 'head';
+          part = parts.headZone;
+        }
+      }
       for (const plate of parts.armor) {
         if (!plate.alive) continue;
         const vol = plate,
@@ -970,6 +1256,7 @@ class Mobs {
       }
       for (const weak of parts.weak) {
         if (!weak.alive || (weak.onRear && mob.rear < 0.4)) continue;
+        this._occSelf = weak;
         const cover = weak.cover && weak.cover.alive ? weak.cover : null;
         const inv = this._inv(weak);
         let t = rayVsLocalBox(inv, weak.min, weak.max, padLocal, ox, oy, oz, dirX, dirY, dirZ, bestT),
@@ -987,13 +1274,14 @@ class Mobs {
         if (
           cover
             ? t < firstT + OPEN_DEPTH && this._openTo(entered, t, cover, ox, oy, oz, dirX, dirY, dirZ)
-            : t < firstT + OPEN_DEPTH && this._soreHit(mob, weak, inv, entered, pad, ox, oy, oz, dirX, dirY, dirZ, bestT)
+            : t < firstT + OPEN_DEPTH && this._soreHit(mob, weak, inv, entered, pad, ox, oy, oz, dirX, dirY, dirZ, bestT, firstT)
         ) {
           specT = t;
           zone = 'weak';
           part = weak;
         }
       }
+      this._occMob = this._occSelf = null;
       const mobT = Math.min(firstT, specT);
       if (mobT < bestT) {
         bestT = mobT;
@@ -1046,10 +1334,21 @@ class Mobs {
     }
     const killed = mob.hp <= 0;
     if (!opts.dot) {
-      // At most one hit flash every 0.16 s, so a sprayed beast stays readable instead of staying white.
-      if (killed || !(this.time - mob.flashAt < 0.16)) {
+      // A hit reads through the marker, the number and the puff: the beast keeps its form. Only the
+      // part struck lifts softly for a frame or two (a plate, a sore, or the part nearest the
+      // impact), at most every HIT_FLASH.every s; a kill lights the whole beast.
+      const broke = zone === 'armor' && opts.part && !opts.part.alive;
+      if (killed || broke || !(this.time - mob.flashAt < HIT_FLASH.every)) {
         mob.flashAt = this.time;
-        this._flash(mob, zone === 'armor' ? '#9fd0ee' : crit ? '#ffd75a' : '#fff3c4', crit ? 0.1 : 0.06);
+        const color = zone === 'armor' ? '#9fd0ee' : crit ? '#ffd75a' : '#fff3c4',
+          node = killed || broke
+            ? null
+            : (zone === 'armor' || zone === 'weak') && opts.part && opts.part.n
+              ? opts.part.n
+              : opts.x !== void 0
+                ? this._partAt(mob, opts.x, opts.y, opts.z)
+                : null;
+        this._flash(mob, color, killed || broke ? 0.08 : HIT_FLASH.time, node, true);
       }
       if (opts.x !== void 0 && zone !== 'armor' && !killed) {
         this._spill(mob, opts.x, opts.y, opts.z, crit ? 5 : 3, opts.dx || 0, opts.dz || 0, 0.7);
@@ -1196,6 +1495,8 @@ class Mobs {
   }
   _breakArmor(mob, plate) {
     plate.alive = false;
+    // A plate breaking is an event: the whole beast lights up once.
+    this._flash(mob, '#9fd0ee', 0.08, null, true);
     this.zonePos(mob, plate, _tmpVec);
     plate.n.enabled = false;
     this.fx.burst('plate', _tmpVec.x, _tmpVec.y, _tmpVec.z, 7, 1 + mob.sc * 0.3, {
@@ -1437,6 +1738,92 @@ class Mobs {
       }
     }
   }
+  // The way out of every telegraphed attack covering (x, z), `pad` m wide (an actor's radius plus
+  // room): a slam ring or fuse winding up, a leap's landing ring, shells and globs about to land,
+  // a beam or a charge lining up. Returns a push { x, z } (direction times depth) or null.
+  dangerAt(x, z, pad = 0.9, out = { x: 0, z: 0 }) {
+    let px = 0,
+      pz = 0,
+      hit = false;
+    const circle = (cx, cz, r) => {
+      const dx = x - cx,
+        dz = z - cz,
+        d = Math.hypot(dx, dz),
+        depth = r + pad - d;
+      if (depth <= 0) return;
+      hit = true;
+      const k = d > 1e-3 ? depth / d : depth;
+      px += d > 1e-3 ? dx * k : k;
+      pz += d > 1e-3 ? dz * k : 0;
+    };
+    const line = (ax, az, bx, bz, w) => {
+      const lx = bx - ax,
+        lz = bz - az,
+        len2 = lx * lx + lz * lz || 1,
+        f = clamp(((x - ax) * lx + (z - az) * lz) / len2, 0, 1),
+        cx = ax + lx * f,
+        cz = az + lz * f;
+      if (f <= 0) return;
+      const dx = x - cx,
+        dz = z - cz,
+        d = Math.hypot(dx, dz),
+        depth = w + pad - d;
+      if (depth <= 0) return;
+      hit = true;
+      // Step out sideways, on the side already taken (or the left of the line).
+      const len = Math.sqrt(len2),
+        sx = d > 1e-3 ? dx / d : -lz / len,
+        sz = d > 1e-3 ? dz / d : lx / len;
+      px += sx * depth;
+      pz += sz * depth;
+    };
+    for (let i = this.landing.length - 1; i >= 0; i--) {
+      const spot = this.landing[i];
+      if (spot.until < this.time) {
+        this.landing.splice(i, 1);
+        continue;
+      }
+      circle(spot.x, spot.z, spot.r);
+    }
+    for (const mob of this.list) {
+      if (!mob.alive || !mob.atk) continue;
+      const atk = mob.atk;
+      if (mob.state === 'windup') {
+        if (atk.kind === 'slam') circle(mob.x, mob.z, mob.slamR || atk.radius);
+        else if (atk.kind === 'burst') circle(mob.x, mob.z, atk.radius);
+        else if (atk.kind === 'leap') circle(mob.aimX, mob.aimZ, atk.radius);
+        else if (atk.kind === 'beam' && mob.beamX !== undefined) {
+          const dx = mob.beamX - mob.x,
+            dz = mob.beamZ - mob.z,
+            l = Math.hypot(dx, dz) || 1;
+          line(mob.x, mob.z, mob.x + (dx / l) * (atk.reach + 20), mob.z + (dz / l) * (atk.reach + 20), 0.55);
+        } else if (atk.kind === 'charge') {
+          const dx = mob.aimX - mob.x,
+            dz = mob.aimZ - mob.z,
+            l = Math.hypot(dx, dz) || 1;
+          line(mob.x, mob.z, mob.x + (dx / l) * atk.speed * atk.time, mob.z + (dz / l) * atk.speed * atk.time, mob.r);
+        }
+      } else if (mob.state === 'attack' && atk.kind === 'leap' && mob.landX !== undefined) {
+        circle(mob.landX, mob.landZ, atk.radius);
+      } else if (mob.state === 'attack' && atk.kind === 'charge') {
+        line(mob.x, mob.z, mob.x + mob.dirX * atk.speed, mob.z + mob.dirZ * atk.speed, mob.r);
+      }
+    }
+    if (!hit) return null;
+    out.x = px;
+    out.z = pz;
+    return out;
+  }
+  // How far an actor keeps from a beast it fights so its slam never reaches: the slam's radius
+  // plus `spare` for elites and bosses, 0 for the rest.
+  slamKeep(mob, spare = 1) {
+    if (!mob.def.elite && !mob.def.boss) return 0;
+    let r = 0;
+    for (const atk of mob.def.attacks) {
+      if (atk.kind === 'slam') r = Math.max(r, atk.radius);
+    }
+    return r ? r + spare : 0;
+  }
   nearest(x, z, range, filter = null) {
     let best = null,
       bestD2 = range * range;
@@ -1605,6 +1992,7 @@ class Mobs {
   update(dt) {
     this.time += dt;
     this.baker.pulse(0.86 + 0.16 * Math.sin(this.time * 2.6));
+    this.baker.light();
     // Dead beasts leave the list here, never in the middle of someone's loop over it.
     for (let k = this.list.length - 1; k >= 0; k--) {
       const mob = this.list[k];
@@ -1970,6 +2358,10 @@ class Mobs {
           mob.aimX = tx + (target && target.vel ? target.vel.x * lead : 0);
           mob.aimZ = tz + (target && target.vel ? target.vel.z * lead : 0);
           mob.aimY = ty;
+          // Where the beast stood when its aim locked: the jaws close from there, so a beast
+          // still sliding in from its run does not carry them onto a player stepping back.
+          mob.lockX = mob.x;
+          mob.lockZ = mob.z;
         }
         const aimDx = mob.aimX - mob.x,
           aimDz = mob.aimZ - mob.z,
@@ -2187,7 +2579,15 @@ class Mobs {
     }
     mob.aimX = aimX;
     mob.aimZ = aimZ;
+    mob.lockX = mob.x;
+    mob.lockZ = mob.z;
     mob.hitDone = false;
+    if (atk.kind === 'slam') {
+      // The ring shrinks to what a walk out can beat from where the target stands now.
+      const target = mob.target,
+        dist = target ? Math.hypot(target.pos.x - mob.x, target.pos.z - mob.z) : 0;
+      mob.slamR = clamp(dist + PLAYER.walk * Math.max(0, atk.windup - SLAM_REACT) - SLAM_SPARE, Math.min(atk.radius, 2.5), atk.radius);
+    }
     mob.ringT = 0;
     this._set(mob, 'windup');
     if (this.cb.sfx) {
@@ -2207,7 +2607,8 @@ class Mobs {
       if (mob.ringT <= 0) {
         mob.ringT = 0.3;
         // Drawn at the true reach (the actor's radius is part of the test).
-        fx.ring(mob.x, mob.y + 0.08, mob.z, atk.radius + 0.38, (atk.radius + 0.38) * 0.25, {
+        const ringR = (mob.slamR || atk.radius) + 0.38;
+        fx.ring(mob.x, mob.y + 0.08, mob.z, ringR, ringR * 0.25, {
           color: '#ff5a2e',
           life: 0.3,
           width: 0.16,
@@ -2319,16 +2720,18 @@ class Mobs {
     }
     switch (atk.kind) {
       case 'bite': {
-        // The jaws close where the target was when the aim locked (or closer): step out of
-        // that spot after the snarl and the bite misses.
+        // The jaws close where the target was when the aim locked (or closer), reached from where
+        // the beast stood then: step out of that spot after the snarl and the bite misses.
         const yawRad = mob.yaw * DEG,
           fwdX = Math.sin(yawRad),
           fwdZ = Math.cos(yawRad),
+          fromX = mob.lockX ?? mob.x,
+          fromZ = mob.lockZ ?? mob.z,
           reach = atk.reach + mob.r * 0.5,
-          aimDist = Math.hypot(mob.aimX - mob.x, mob.aimZ - mob.z),
+          aimDist = Math.hypot(mob.aimX - fromX, mob.aimZ - fromZ),
           jawDist = Math.min(reach, Math.max(mob.r * 0.6, aimDist)),
-          jawX = mob.x + fwdX * jawDist,
-          jawZ = mob.z + fwdZ * jawDist;
+          jawX = fromX + (aimDist > 1e-3 ? (mob.aimX - fromX) / aimDist : fwdX) * jawDist,
+          jawZ = fromZ + (aimDist > 1e-3 ? (mob.aimZ - fromZ) / aimDist : fwdZ) * jawDist;
         mob.lunge = 1;
         mob.jawA = 0;
         if (atk.lunge) {
@@ -2339,7 +2742,7 @@ class Mobs {
           if (!actor.alive) continue;
           const dy = actor.pos.y - mob.y;
           if (
-            Math.hypot(actor.pos.x - jawX, actor.pos.z - jawZ) < BITE_JAWS + (actor.radius || 0.4) &&
+            Math.hypot(actor.pos.x - jawX, actor.pos.z - jawZ) < (mob.def.elite || mob.def.boss ? BITE_JAWS : BITE_JAWS_SMALL) + (actor.radius || 0.4) &&
             dy < mob.def.size[1] * mob.sc + 0.6 &&
             dy > -1
           ) {
@@ -2387,7 +2790,7 @@ class Mobs {
         break;
       }
       case 'slam':
-        this._shock(mob, atk.radius, atk.dmg, true);
+        this._shock(mob, mob.slamR || atk.radius, atk.dmg, true);
         this._set(mob, 'recover');
         break;
       case 'quill':
@@ -2578,14 +2981,37 @@ class Mobs {
       });
       this.fx.burst('dust', mx, my, mz, 2, 0.6);
     } else {
-      const isMortar = atk.kind === 'mortar',
-        grav = isMortar ? 12 : 14,
-        dist = Math.hypot(tx - mx, tz - mz),
-        flight = isMortar ? clamp(1.3 + dist / 45, 1.4, 2.3) : clamp(dist / atk.speed, 0.45, 1.5),
-        spreadX = (Math.random() - 0.5) * (isMortar ? 5 : 1.6),
-        spreadZ = (Math.random() - 0.5) * (isMortar ? 5 : 1.6),
-        landX = tx + tvx * flight * 0.6 + spreadX,
-        landZ = tz + tvz * flight * 0.6 + spreadZ,
+      const isMortar = atk.kind === 'mortar';
+      let landX, landZ, flight;
+      if (isMortar) {
+        // The volley's pattern (see MORTAR_RING): a centre where the target stands at the first
+        // launch, then a ring around it with an opening to one side.
+        const seq = mob.seq || { left: 1 },
+          shot = (atk.count || 1) - seq.left;
+        if (shot === 0 || seq.cx === undefined) {
+          const side = Math.random() < 0.5 ? 1 : -1;
+          seq.cx = tx + (Math.random() - 0.5) * 0.8;
+          seq.cz = tz + (Math.random() - 0.5) * 0.8;
+          // The opening faces across the line from the beast, to its left or right.
+          seq.gapAng = Math.atan2(tx - mob.x, tz - mob.z) + (side * Math.PI) / 2;
+        }
+        landX = seq.cx;
+        landZ = seq.cz;
+        if (shot > 0) {
+          const ring = (atk.count || 1) - 1,
+            step = ring > 1 ? (TAU - MORTAR_GAP) / (ring - 1) : 0,
+            ang = ring > 1 ? seq.gapAng + MORTAR_GAP / 2 + (shot - 1) * step : seq.gapAng + Math.PI,
+            rad = atk.radius * MORTAR_RING;
+          landX += Math.sin(ang) * rad;
+          landZ += Math.cos(ang) * rad;
+        }
+        flight = clamp(1.3 + Math.hypot(landX - mx, landZ - mz) / 45, 1.4, 2.3);
+      } else {
+        flight = clamp(Math.hypot(tx - mx, tz - mz) / atk.speed, 0.45, 1.5);
+        landX = tx + tvx * flight * SPIT_LEAD + (Math.random() - 0.5) * 1.6;
+        landZ = tz + tvz * flight * SPIT_LEAD + (Math.random() - 0.5) * 1.6;
+      }
+      const grav = isMortar ? 12 : 14,
         landY = this.level.heightAt(landX, landZ),
         vel = ballisticVelocity(mx, my, mz, landX, landY + 0.2, landZ, grav, flight);
       this.shots.fire({
@@ -2605,6 +3031,7 @@ class Mobs {
         life: flight + 1.5,
         from: mob,
       });
+      this.landing.push({ x: landX, z: landZ, r: atk.radius, until: this.time + flight + 0.1 });
       this.fx.ring(landX, landY + 0.08, landZ, atk.radius + 0.38, (atk.radius + 0.38) * 0.2, {
         color: '#ff5a2e',
         life: flight,

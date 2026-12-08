@@ -1186,13 +1186,33 @@ class Run {
   }
   // When the next hold-out wave goes (called every frame of the hold).
   _holdWaves() {
+    const threat = this.threat,
+      gap = THREAT.waveGap[threat],
+      wait = THREAT.waveWait ? THREAT.waveWait[threat] : 0;
     // Keep the pressure on: when the field is nearly clear the next wave comes early.
     if (this.wave > 0 && !this.lastWave && this.waveT > 2.5 && this.g.mobs.active <= 2) {
       this.waveT = 2.5;
     }
     // Once the last wave (and its elite) has been sent, the rest of the hold is fighting it.
     if (this.waveT <= 0 && this.holdT > 4 && !this.lastWave) {
-      this.waveT = this._wave() ? THREAT.waveGap[this.threat] : 2;
+      if (wait && this.wave > 0 && this.g.mobs.active > wait && this.holdT >= gap * 1.6) {
+        // A crowded field at high threat: the wave waits for the last one to thin out (the
+        // mirror of the early call above). The last wave never waits.
+        this.waveT = 0.5;
+      } else {
+        this.waveT = this._wave() ? gap : 2;
+      }
+    }
+    // The waves the HUD counts: those sent and those that still fit in the hold.
+    if (this.wave > 0) {
+      let left = 0;
+      if (!this.lastWave) {
+        for (let t = this.holdT - Math.max(0, this.waveT); t > 4; t -= gap) {
+          left++;
+          if (t < gap * 1.6) break;
+        }
+      }
+      this.waves = this.wave + left;
     }
   }
   // One hold-out wave: a bigger group from one announced lane — howls from that side, a toast
@@ -1223,9 +1243,17 @@ class Run {
       // The last wave brings the land's elite from threat 2 (any wave from threat 4), on top
       // of the horde rather than instead of it.
       elite = (last && threat >= 2) || threat >= 4,
-      budget = THREAT.wave[threat] * (1 + 0.15 * (this.wave - 1)) + (elite && last ? MOBS[this.zone.elite].cost : 0),
-      pack = this.compose(budget, elite && last ? 'always' : elite).slice(0, room);
+      budget = THREAT.wave[threat] * (1 + 0.15 * (this.wave - 1)) + (elite && last ? MOBS[this.zone.elite].cost : 0);
+    let pack = this.compose(budget, elite && last ? 'always' : elite).slice(0, room);
+    const fodderCap = THREAT.fodderCap ? THREAT.fodderCap[threat] : 0;
+    if (fodderCap) {
+      // Top the field's fodder up to the cap, no further (each Shardling is a blast).
+      const fodder = this.zone.fodder;
+      let fodderRoom = fodderCap - (mobs.list || []).filter((mob) => mob.alive && mob.type === fodder && mob.state !== 'idle').length;
+      pack = pack.filter((kind) => kind !== fodder || fodderRoom-- > 0);
+    }
     if (!pack.length) {
+      this.wave--;
       return false;
     }
     this.lastWave = last;

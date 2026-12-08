@@ -646,8 +646,8 @@ var WEAPON_UPGRADE = {
 //   fodder (cheap, big enough to hit, runs straight, never faster than a sprinting player),
 //   ranged (keeps its distance, but has a close-range answer), bruiser (tanky melee with a
 //   readable big move), elite (pack leader) and boss. `role` drives the spawn composer.
-// Timings: bites stop tracking the target at 68 % of the wind-up (mobs.js BITE_LOCK), so a
-// wind-up of 0.5 s leaves 0.16 s to step out of the jaws after the snarl.
+// Timings: bites stop tracking the target at half the wind-up (mobs.js BITE_LOCK), so a
+// wind-up of 0.5 s leaves 0.25 s to step out of the jaws after the snarl (about 1.2 m walking).
 // `scale` multiplies the model (and so its hit volumes); `size` is the box at scale 1 used
 // for the placeholder model, the centre of mass and height tests. Hit registration itself
 // comes from the model's part nodes (see mobs.js, "Hit volumes").
@@ -802,6 +802,21 @@ var MOBS = {
     shard: [3, 4],
     cost: 60,
     boss: true,
+    // The head node carries the tusks: only the skull, snout and crown count as head; the tusks
+    // (outside the cheeks, and their roots under them) are body boxes that hug them, so the air
+    // beside and between them is nothing (model space, scale 1; mobs.js, "Hit volumes").
+    hitBoxes: {
+      head: [
+        [-0.78, 1.1, 0.8, 0.78, 2.25, 1.6],
+        [-0.5, 0.86, 0.8, 0.5, 1.1, 1.6],
+        [-0.6, 0.86, 1.6, 0.6, 2.25, 2.4],
+        [-0.92, 2.2, 0.8, 0.92, 2.66, 1.5],
+        { clip: [0.8, 0.5, 0.5, 1.6, 2.7, 3], kind: 'body', max: 6 },
+        { clip: [-1.6, 0.5, 0.5, -0.8, 2.7, 3], kind: 'body', max: 6 },
+        { clip: [0.45, 0.5, 1.62, 0.8, 1.25, 3], kind: 'body', max: 3 },
+        { clip: [-0.8, 0.5, 1.62, -0.45, 1.25, 3], kind: 'body', max: 3 },
+      ],
+    },
     attacks: [
       {
         kind: 'charge',
@@ -1211,6 +1226,9 @@ var MOBS = {
     model: 'fmob_golem',
     zone: 'shard',
     role: 'boss',
+    // The last boss stands a head over everything in its land (5.2 m; the Blight Bear is 2.2 m) and
+    // reads from 30 m: hit volumes, reach and radius scale with it.
+    scale: 1.3,
     hp: 5200,
     speed: 3.6,
     turn: 100,
@@ -1411,6 +1429,9 @@ var JOBS = {
 // pack/every: roaming packs (fewer, bigger than before). wave/waveGap/holdCap: the beacon
 // hold-out, where the horde comes in announced waves. maxAlive caps *awake* beasts for packs
 // and summons (idle guards elsewhere on the map do not count).
+// waveWait: from threat 4 a wave that is due waits until no more than this many beasts are awake
+// (the last wave never waits), so waves land, are fought, then breathe. fodderCap: the most of the
+// land's fodder a hold-out wave tops the field up to (a Shardling is a 28 + 24 blast).
 var THREAT = {
   guard: [0, 9, 13, 18, 24, 31],
   pack: [0, 8, 11, 15, 19, 24],
@@ -1426,6 +1447,8 @@ var THREAT = {
   wave: [0, 13, 18, 24, 30, 36],
   waveGap: [0, 9.5, 9, 8.5, 8, 7.5],
   holdCap: [0, 20, 24, 27, 30, 32],
+  waveWait: [0, 0, 0, 0, 13, 14],
+  fodderCap: [0, 0, 0, 0, 10, 10],
 };
 var SOLO_BONUS = {
   scrap: 1.5,
@@ -1692,6 +1715,14 @@ var SQUAD_ROLES = {
 };
 var SQUAD_RULES = {
   max: 3,
+  // Mates support the player and do not replace him: they take on the player's target, beasts that
+  // go for the player or for them, and beasts within `guard` m of the player; they keep out of an
+  // elite's or boss's slam (its radius + `slamSpare` m) and step out of telegraphs.
+  guard: 8,
+  slamSpare: 1,
+  // Hero damage when the squad far outguns the camp: x clamp(easy / (power / enemy), easyMin, 1).
+  easy: 1.5,
+  easyMin: 0.4,
   // seconds of holding E to get a downed hero up
   revive: 3.2,
   follow: 5.5,
