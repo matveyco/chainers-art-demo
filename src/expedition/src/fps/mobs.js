@@ -2,11 +2,46 @@ import { pc, ent, walkTree } from '../world/engine.js';
 import { GRID, TILE, HALF } from './terrain.js';
 import { ballisticVelocity } from './shots.js';
 import { clamp, lerp } from '../core/util.js';
-import { MOBS, HIT_ZONES } from './config.js';
-import { rayVsSphere, rayVsOrientedBox } from './solids.js';
+import { MOBS, HIT_ZONES, ZONES } from './config.js';
+import { rayVsSphere } from './solids.js';
 import { MobBaker } from './bake.js';
-var DEG2RAD3 = Math.PI / 180;
-var TAU2 = Math.PI * 2;
+
+// Mobs: every beast of a mission, its AI, hit registration, reactions and death.
+//
+// Hit volumes. At spawn every part node of the model becomes volumes that follow the node
+// (and so every pose, lunge, rear and head turn): each mesh node is cut into slabs along its
+// longest side, each the oriented box of the triangles in it (body, legs, shins, arms, tail,
+// quills…); `head` and `jaw` slabs count as head shots; `armor_*` are boxes with health;
+// `weak_*` are their drawn box plus a sphere of at least HIT_ZONES.weakMin (0.25 m) or
+// weakMinBoss (0.4 m). A ray takes the first box it enters; a sore or plate wins if it is
+// entered no deeper than WEAK_TOL / ARMOR_TOL behind that, or (sores) when an exact triangle
+// test finds nothing drawn in front of it. A sore under a live plate does not count.
+// `MOBS[id].hitBoxes[node]` replaces a node's box (model space, scale 1) where the mesh is
+// misleading (the Tusker's head includes its tusks).
+// Node names read: head, jaw, leg_<fl|fr|bl|br|ml|mr>, shin_<..> (child of a leg, bends),
+// arm_l/r, body|torso (rearing pivot), sway_tail, sway_quills, muzzle, weak_*, armor_*, glow_*,
+// spinZ_*.
+//
+// Reactions. damage() calls react(): a flinch scaled by the share of health taken and pushed
+// from the side the hit came from, a head snap on head shots, a capped knock-back by mass, and
+// a stagger (wind-up cancelled, 0.35–0.5 s) on heavy hits or weak-spot hits.
+//   mobs.react(mob, dealt, opts)   — call it to add a reaction without damage, e.g.
+//     mobs.react(mob, 0, { dx, dz, force: 2, zone: 'head', stagger: true })
+//     opts: dx/dz (direction the hit travels), x/y/z (impact), zone, force (× flinch),
+//     knock (m/s-ish push), stagger (force a stagger).
+//   mobs.onHitReact = (mob, info) => {}  — called after every reaction, info: { dealt, zone,
+//     crit, killed, stagger, force, dx, dz, x, y, z }. Use it for hit-stop or camera kicks.
+//
+// Death. A beast breaks into its part nodes, which tumble with gravity and bounce on the
+// terrain for about a second, then sink into the ground; a burst in the land's colour
+// (ZONES[zone].gore) goes with it. Bosses buckle for 2.4 s first.
+//
+// Sound cues sent to cb.sfx(cue, mob): alert, windup_<kind>, strike_<kind>, crash, blink,
+// kamikaze (Shardling running in), intro (elite/boss first sees you), death_boss, collapse.
+// cb.intro(mob) is called once when an elite, alpha or boss first wakes up.
+
+var DEG = Math.PI / 180;
+var TAU = Math.PI * 2;
 var LEG_PHASE = {
   fl: 0,
   br: 0.08,
@@ -15,9 +50,251 @@ var LEG_PHASE = {
   ml: 0.3,
   mr: 0.8,
 };
+// Share of a wind-up during which the beast still follows its target; then the aim is locked.
+var BITE_LOCK = 0.68;
+var AIM_LOCK = 0.72;
+// A bite hurts actors within this radius (plus the actor's own) of where the jaws close.
+var BITE_JAWS = 0.55;
+// Feet more than this above the beast's own ground clear a slam (a jump near its apex does).
+var SLAM_CLEAR = 1.1;
+// Hit acceptance behind the first body surface (metres).
+var WEAK_TOL = 0.12;
+var ARMOR_TOL = 0.15;
+// How far behind the first box an exact triangle check may still find a sore or plate in the open.
+var OPEN_DEPTH = 3;
+// Knock-back: largest change of speed from one hit, and how much faster than its run a beast
+// can be pushed.
+var KNOCK_HIT = 4;
+var KNOCK_OVER = 4.5;
+// Pack and summon beasts climb out of the ground for this long (hittable all the while).
+var SPAWN_RISE = 0.45;
+var CORPSE_TUMBLE = 1.05;
+var CORPSE_SINK = 0.7;
+var BOSS_DEATH = 2.4;
+var GRAVITY = 22;
+var BLINK_TELL = {
+  kind: 'blink',
+  windup: 0.5,
+  cool: 0,
+};
 var _tmpVec = new pc.Vec3();
-var OZt = new pc.Mat4();
+var _tmpVec2 = new pc.Vec3();
+var _tmpMat = new pc.Mat4();
+var _tmpMat2 = new pc.Mat4();
+var _tmpQuat = new pc.Quat();
 var nextMobId = 1;
+// The facing a state asks for this frame (one shared buffer, read right after _think's switch).
+var FACE = [0, 0];
+var faceTo = (x, z) => ((FACE[0] = x), (FACE[1] = z), FACE);
+var isMeshNode = (node) => !!(node.render && node.render.meshInstances && node.render.meshInstances.length);
+function meshBox(node) {
+  let min = null,
+    max = null;
+  for (const meshInst of node.render.meshInstances) {
+    const aabb = meshInst.mesh && meshInst.mesh.aabb;
+    if (!aabb) continue;
+    const lo = aabb.getMin(),
+      hi = aabb.getMax();
+    if (!min) {
+      min = [lo.x, lo.y, lo.z];
+      max = [hi.x, hi.y, hi.z];
+    } else {
+      min = [Math.min(min[0], lo.x), Math.min(min[1], lo.y), Math.min(min[2], lo.z)];
+      max = [Math.max(max[0], hi.x), Math.max(max[1], hi.y), Math.max(max[2], hi.z)];
+    }
+  }
+  return min ? { min: min, max: max } : null;
+}
+// A part's mesh cut into slabs along its longest side (about 0.45 m each, up to 5), each the box
+// of the triangles inside it: a tapering spire, a mound or a long body is hit where it is drawn,
+// not in the air of one big box around it. Shared meshes share the result.
+var SLAB = 0.45;
+var slabCache = new WeakMap();
+function slabBoxes(node) {
+  const whole = meshBox(node);
+  if (!whole) {
+    return [];
+  }
+  const key = node.render.meshInstances[0].mesh;
+  const cached = key && slabCache.get(key);
+  if (cached) {
+    return cached;
+  }
+  const ext = [whole.max[0] - whole.min[0], whole.max[1] - whole.min[1], whole.max[2] - whole.min[2]],
+    axis = ext[0] >= ext[1] && ext[0] >= ext[2] ? 0 : ext[1] >= ext[2] ? 1 : 2,
+    count = clamp(Math.round(ext[axis] / SLAB), 1, 5);
+  let boxes = [whole];
+  if (count > 1) {
+    const step = ext[axis] / count,
+      slabs = [];
+    for (let i = 0; i < count; i++) {
+      slabs.push({ min: [1e9, 1e9, 1e9], max: [-1e9, -1e9, -1e9] });
+    }
+    let triangles = 0;
+    for (const meshInst of node.render.meshInstances) {
+      const mesh = meshInst.mesh;
+      if (!mesh || !mesh.getPositions) continue;
+      const pos = [],
+        idx = [];
+      try {
+        mesh.getPositions(pos);
+        mesh.getIndices(idx);
+      } catch (err) {
+        continue;
+      }
+      const n = idx.length || pos.length / 3;
+      for (let i = 0; i + 2 < n; i += 3) {
+        const a = (idx.length ? idx[i] : i) * 3,
+          b = (idx.length ? idx[i + 1] : i + 1) * 3,
+          c = (idx.length ? idx[i + 2] : i + 2) * 3,
+          lo = [Math.min(pos[a], pos[b], pos[c]), Math.min(pos[a + 1], pos[b + 1], pos[c + 1]), Math.min(pos[a + 2], pos[b + 2], pos[c + 2])],
+          hi = [Math.max(pos[a], pos[b], pos[c]), Math.max(pos[a + 1], pos[b + 1], pos[c + 1]), Math.max(pos[a + 2], pos[b + 2], pos[c + 2])],
+          first = clamp(Math.floor((lo[axis] - whole.min[axis]) / step), 0, count - 1),
+          last = clamp(Math.floor((hi[axis] - whole.min[axis]) / step), 0, count - 1);
+        triangles++;
+        for (let s = first; s <= last; s++) {
+          const slab = slabs[s],
+            from = whole.min[axis] + s * step,
+            to = from + step;
+          for (let k = 0; k < 3; k++) {
+            const kLo = k === axis ? Math.max(lo[k], from) : lo[k],
+              kHi = k === axis ? Math.min(hi[k], to) : hi[k];
+            if (kLo < slab.min[k]) slab.min[k] = kLo;
+            if (kHi > slab.max[k]) slab.max[k] = kHi;
+          }
+        }
+      }
+    }
+    const used = slabs.filter((slab) => slab.min[0] <= slab.max[0]);
+    if (triangles && used.length) {
+      boxes = used;
+    }
+  }
+  if (key) {
+    slabCache.set(key, boxes);
+  }
+  return boxes;
+}
+// The triangles of a part (node space), for the one exact test rayHit needs: is anything drawn
+// in front of a sore the ray reaches a little behind a body box?
+var triCache = new WeakMap();
+function nodeTris(node) {
+  const key = node.render.meshInstances[0].mesh;
+  let tris = key && triCache.get(key);
+  if (tris) {
+    return tris;
+  }
+  const out = [];
+  for (const meshInst of node.render.meshInstances) {
+    const mesh = meshInst.mesh;
+    if (!mesh || !mesh.getPositions) continue;
+    const pos = [],
+      idx = [];
+    try {
+      mesh.getPositions(pos);
+      mesh.getIndices(idx);
+    } catch (err) {
+      continue;
+    }
+    const n = idx.length || pos.length / 3;
+    for (let i = 0; i + 2 < n; i += 3) {
+      for (let k = 0; k < 3; k++) {
+        const v = (idx.length ? idx[i + k] : i + k) * 3;
+        out.push(pos[v], pos[v + 1], pos[v + 2]);
+      }
+    }
+  }
+  tris = new Float32Array(out);
+  if (key) {
+    triCache.set(key, tris);
+  }
+  return tris;
+}
+// First triangle along a ray given in world space, tested in node space. -1 if none before maxT.
+function rayVsLocalTris(inv, tris, ox, oy, oz, dx, dy, dz, maxT) {
+  const lox = inv[0] * ox + inv[4] * oy + inv[8] * oz + inv[12],
+    loy = inv[1] * ox + inv[5] * oy + inv[9] * oz + inv[13],
+    loz = inv[2] * ox + inv[6] * oy + inv[10] * oz + inv[14],
+    ldx = inv[0] * dx + inv[4] * dy + inv[8] * dz,
+    ldy = inv[1] * dx + inv[5] * dy + inv[9] * dz,
+    ldz = inv[2] * dx + inv[6] * dy + inv[10] * dz;
+  let best = -1;
+  for (let i = 0; i < tris.length; i += 9) {
+    const e1x = tris[i + 3] - tris[i],
+      e1y = tris[i + 4] - tris[i + 1],
+      e1z = tris[i + 5] - tris[i + 2],
+      e2x = tris[i + 6] - tris[i],
+      e2y = tris[i + 7] - tris[i + 1],
+      e2z = tris[i + 8] - tris[i + 2],
+      px = ldy * e2z - ldz * e2y,
+      py = ldz * e2x - ldx * e2z,
+      pz = ldx * e2y - ldy * e2x,
+      det = e1x * px + e1y * py + e1z * pz;
+    if (det > -1e-12 && det < 1e-12) continue;
+    const inv2 = 1 / det,
+      tx = lox - tris[i],
+      ty = loy - tris[i + 1],
+      tz = loz - tris[i + 2],
+      u = (tx * px + ty * py + tz * pz) * inv2;
+    if (u < 0 || u > 1) continue;
+    const qx = ty * e1z - tz * e1y,
+      qy = tz * e1x - tx * e1z,
+      qz = tx * e1y - ty * e1x,
+      v = (ldx * qx + ldy * qy + ldz * qz) * inv2;
+    if (v < 0 || u + v > 1) continue;
+    const t = (e2x * qx + e2y * qy + e2z * qz) * inv2;
+    if (t > 0 && t < maxT && (best < 0 || t < best)) {
+      best = t;
+    }
+  }
+  return best;
+}
+// Ray against an axis-aligned box given in the space of an inverse world matrix `inv`
+// (Float32Array, column-major). The ray parameter is the same in both spaces.
+function rayVsLocalBox(inv, min, max, pad, ox, oy, oz, dx, dy, dz, maxT) {
+  const lox = inv[0] * ox + inv[4] * oy + inv[8] * oz + inv[12],
+    loy = inv[1] * ox + inv[5] * oy + inv[9] * oz + inv[13],
+    loz = inv[2] * ox + inv[6] * oy + inv[10] * oz + inv[14],
+    ldx = inv[0] * dx + inv[4] * dy + inv[8] * dz,
+    ldy = inv[1] * dx + inv[5] * dy + inv[9] * dz,
+    ldz = inv[2] * dx + inv[6] * dy + inv[10] * dz;
+  let tNear = 0,
+    tFar = maxT;
+  for (let axis = 0; axis < 3; axis++) {
+    const o = axis === 0 ? lox : axis === 1 ? loy : loz,
+      d = axis === 0 ? ldx : axis === 1 ? ldy : ldz,
+      lo = min[axis] - pad,
+      hi = max[axis] + pad;
+    if (Math.abs(d) < 1e-12) {
+      if (o < lo || o > hi) {
+        return -1;
+      }
+      continue;
+    }
+    let t0 = (lo - o) / d,
+      t1 = (hi - o) / d;
+    if (t0 > t1) {
+      const swap = t0;
+      t0 = t1;
+      t1 = swap;
+    }
+    if (t0 > tNear) tNear = t0;
+    if (t1 < tFar) tFar = t1;
+    if (tNear > tFar) {
+      return -1;
+    }
+  }
+  return tNear;
+}
+// Distance from a point to an axis-aligned box.
+function pointBoxDist(p, min, max) {
+  let d2 = 0;
+  for (let i = 0; i < 3; i++) {
+    const v = p[i] < min[i] ? min[i] - p[i] : p[i] > max[i] ? p[i] - max[i] : 0;
+    d2 += v * v;
+  }
+  return Math.sqrt(d2);
+}
 class Mobs {
   constructor(engine, level, fx, shots) {
     this.engine = engine;
@@ -26,8 +303,11 @@ class Mobs {
     this.shots = shots;
     this.list = [];
     this.actors = [];
+    this.corpses = [];
     this.root = ent('mobs');
+    this.corpseRoot = ent('corpses');
     engine.app.root.addChild(this.root);
+    engine.app.root.addChild(this.corpseRoot);
     this.scale = {
       hp: 1,
       dmg: 1,
@@ -39,10 +319,12 @@ class Mobs {
       hitActor: null,
       armor: null,
       summon: null,
+      intro: null,
     };
+    this.onHitReact = null;
     this.flow = null;
     this.flowT = 0;
-    this.noise = null;
+    // The one result object of rayHit: copy what you need before the next call.
     this._hit = {
       mob: null,
       t: 0,
@@ -54,6 +336,8 @@ class Mobs {
     };
     this._flashMats = {};
     this.time = 0;
+    // Bumped after every pose: cached inverse transforms of hit volumes are valid for one stamp.
+    this.stamp = 1;
     this.baker = new MobBaker(engine);
   }
   _flashMat(color) {
@@ -75,9 +359,18 @@ class Mobs {
   clear() {
     for (const mob of this.list) {
       mob.alive = false;
-      mob.e.destroy();
+      if (mob.e) {
+        mob.e.destroy();
+        mob.e = null;
+      }
     }
     this.list.length = 0;
+    for (const corpse of this.corpses) {
+      for (const piece of corpse.pieces) {
+        piece.e.destroy();
+      }
+    }
+    this.corpses.length = 0;
     this.flow = null;
   }
   get alive() {
@@ -89,13 +382,23 @@ class Mobs {
     }
     return count;
   }
+  // Awake, moving beasts: what caps packs, waves and summons (idle guards far away do not count).
+  get active() {
+    let count = 0;
+    for (const mob of this.list) {
+      if (mob.alive && mob.state !== 'idle' && !mob.def.still) {
+        count++;
+      }
+    }
+    return count;
+  }
   spawn(type, x, z, opts = {}) {
     const def = MOBS[type];
     if (!def) {
       return null;
     }
     const engine = this.engine,
-      scale = (opts.alpha ? 1.28 : 1) * (opts.scale || 0.96 + Math.random() * 0.1),
+      scale = (def.scale || 1) * (opts.alpha ? 1.28 : 1) * (opts.scale || 0.96 + Math.random() * 0.1),
       entity = ent('mob_' + type),
       model = engine.model(def.model, {
         batch: false,
@@ -107,6 +410,7 @@ class Mobs {
     entity.addChild(model);
     this.root.addChild(entity);
     const y = this.level.heightAt(x, z),
+      rise = opts.from ? SPAWN_RISE : 0,
       mob = {
         id: nextMobId++,
         type: type,
@@ -120,6 +424,7 @@ class Mobs {
         yaw: opts.yaw ?? Math.random() * 360,
         vx: 0,
         vz: 0,
+        fallV: 0,
         alive: true,
         maxHp: Math.round(def.hp * this.scale.hp * (opts.alpha ? 2.4 : 1) * (opts.hpK || 1)),
         hp: 0,
@@ -127,9 +432,8 @@ class Mobs {
         t: 0,
         target: null,
         retarget: 0,
-        cool: def.attacks.map((attack) => (attack.kind === 'summon' ? attack.cool * 0.5 : Math.random() * 1.2)),
+        cool: def.attacks.map((attack) => (attack.kind === 'summon' ? attack.cool * 0.5 : 0.4 + Math.random() * 1.2)),
         atk: null,
-        atkI: -1,
         seq: null,
         hitDone: false,
         home: opts.home || {
@@ -151,9 +455,20 @@ class Mobs {
         jawA: 0,
         headYaw: 0,
         headPitch: 0,
-        flinch: 0,
-        flinchV: 0,
-        roll: 0,
+        // Reaction springs: body pitch/roll (degrees), shove along the body (m), head snap.
+        kickP: 0,
+        kickPV: 0,
+        kickR: 0,
+        kickRV: 0,
+        shove: 0,
+        shoveV: 0,
+        headKick: 0,
+        headKickV: 0,
+        poise: 0,
+        staggerT: 0,
+        staggerCd: 0,
+        slopeP: 0,
+        slopeR: 0,
         air: 0,
         bristle: 0,
         flashT: 0,
@@ -161,67 +476,126 @@ class Mobs {
         burnT: 0,
         burnDmg: 0,
         stunT: 0,
-        spawnT: opts.from ? 0.7 : 0.25,
+        spawnT: rise,
+        riseT: rise,
         blinkT: 3 + Math.random() * 4,
+        screamT: Math.random(),
         orbit: Math.random() < 0.5 ? 1 : -1,
         spin: [],
         glow: [],
         colors: baked ? baked.colors.slice() : [],
         glowCols: baked ? baked.glowCols.slice() : [],
+        gore: (ZONES[def.zone] || ZONES.shard).gore,
         baked: !!baked,
         lastHurtBy: null,
         r: def.r * scale,
       };
     mob.hp = mob.maxHp;
-    mob.parts = this._parts(mob);
-    this._flashes(mob);
+    // Beasts that arrive awake (packs, waves, summons) announce themselves once they are out.
+    mob.introPending = !!opts.alert && (def.elite || def.boss || !!opts.alpha);
+    mob.mass = Math.max(0.6, (mob.r / 0.55) ** 2);
+    mob.accel = def.accel || clamp(26 - mob.mass * 2.2, 8, 22);
     entity.setPosition(x, y, z);
     entity.setEulerAngles(0, mob.yaw, 0);
-    if (mob.spawnT > 0) {
-      model.setLocalScale(scale * 0.2, scale * 0.2, scale * 0.2);
+    mob.parts = this._parts(mob);
+    this._flashes(mob);
+    if (rise > 0) {
+      this.fx.burst('dust', x, y + 0.2, z, 10, 1 + mob.r * 0.6);
+      this.fx.burst('dirt', x, y + 0.1, z, 8, 1, {
+        radius: mob.r,
+      });
     }
     this.list.push(mob);
     return mob;
   }
   _parts(mob) {
-    const parts = {
+    const def = mob.def,
+      parts = {
         legs: [],
+        shins: [],
         arms: [],
         weak: [],
         armor: [],
+        vols: [],
         head: null,
         jaw: null,
         tail: null,
         quills: null,
         muzzle: null,
+        body: null,
         headZone: null,
       },
       scale = mob.sc,
       seenMats = /* @__PURE__ */ new Set(),
-      makeZone = (node, key) => {
-        if (!node.render || !node.render.meshInstances.length) {
+      overrides = def.hitBoxes || null,
+      modelWorld = mob.model.getWorldTransform(),
+      boxOf = (node) => {
+        const own = overrides && overrides[node.name];
+        if (own) {
+          // Model space (scale 1) → node space.
+          _tmpMat.copy(node.getWorldTransform()).invert();
+          _tmpMat2.mul2(_tmpMat, modelWorld);
+          const min = [1e9, 1e9, 1e9],
+            max = [-1e9, -1e9, -1e9];
+          for (let c = 0; c < 8; c++) {
+            _tmpVec.set(c & 1 ? own[3] : own[0], c & 2 ? own[4] : own[1], c & 4 ? own[5] : own[2]);
+            _tmpMat2.transformPoint(_tmpVec, _tmpVec);
+            min[0] = Math.min(min[0], _tmpVec.x);
+            min[1] = Math.min(min[1], _tmpVec.y);
+            min[2] = Math.min(min[2], _tmpVec.z);
+            max[0] = Math.max(max[0], _tmpVec.x);
+            max[1] = Math.max(max[1], _tmpVec.y);
+            max[2] = Math.max(max[2], _tmpVec.z);
+          }
+          return [{ min: min, max: max }];
+        }
+        return isMeshNode(node) ? slabBoxes(node) : [];
+      },
+      // One volume per slab of the node; the slabs share the node's cached inverse transform.
+      addVol = (node, kind) => {
+        const cache = {
+          n: node,
+          inv: new Float32Array(16),
+          st: 0,
+        };
+        for (const box of boxOf(node)) {
+          parts.vols.push({
+            n: node,
+            kind: kind,
+            min: box.min,
+            max: box.max,
+            c: cache,
+          });
+        }
+      },
+      makeZone = (node, key, kind) => {
+        if (!isMeshNode(node)) {
           return null;
         }
-        let box = new pc.BoundingBox(),
-          first = true;
-        for (const meshInst of node.render.meshInstances) {
-          if (first) {
-            box.copy(meshInst.mesh.aabb);
-            first = false;
-          } else {
-            box.add(meshInst.mesh.aabb);
-          }
+        const box = meshBox(node);
+        if (!box) {
+          return null;
         }
-        const half = box.halfExtents,
-          maxHalf = Math.max(half.x, half.y, half.z),
-          radius = (key === 'head' ? (half.x + half.y + half.z) / 3 : (half.x + half.y + half.z - maxHalf) / 2) * 1.15 * scale;
+        const half = [(box.max[0] - box.min[0]) / 2, (box.max[1] - box.min[1]) / 2, (box.max[2] - box.min[2]) / 2],
+          sum = half[0] + half[1] + half[2],
+          visual = ((sum - Math.max(...half)) / 2) * scale,
+          minR = def.weakMin ?? (def.boss ? HIT_ZONES.weakMinBoss : HIT_ZONES.weakMin);
         return {
           n: node,
           key: key,
-          c: box.center.clone(),
-          r: Math.max(0.12, radius),
+          kind: kind,
+          c: new pc.Vec3((box.min[0] + box.max[0]) / 2, (box.min[1] + box.max[1]) / 2, (box.min[2] + box.max[2]) / 2),
+          min: box.min,
+          max: box.max,
+          // Head: mean half-extent (aim point, squad, muzzle). Weak spots are their drawn box
+          // plus a sphere of at least minR around its centre.
+          r: kind === 'head' ? (sum / 3) * scale : kind === 'weak' ? Math.max(minR, visual * 1.1) : visual,
+          seen: visual,
           alive: true,
           hp: 0,
+          cover: null,
+          inv: new Float32Array(16),
+          st: 0,
         };
       };
     walkTree(mob.model, (node) => {
@@ -231,9 +605,8 @@ class Mobs {
           const mat = meshInst.material;
           if (!mat || seenMats.has(mat)) continue;
           seenMats.add(mat);
-          const diffuse = mat.diffuse,
-            glowing = mat.emissiveIntensity > 0.2 && mat.emissive.r + mat.emissive.g + mat.emissive.b > 0.3,
-            col = glowing ? mat.emissive : diffuse;
+          const glowing = mat.emissiveIntensity > 0.2 && mat.emissive.r + mat.emissive.g + mat.emissive.b > 0.3,
+            col = glowing ? mat.emissive : mat.diffuse;
           (glowing ? mob.glowCols : mob.colors).push(
             '#' +
               [col.r, col.g, col.b]
@@ -249,55 +622,124 @@ class Mobs {
       if (nodeName === 'head') {
         parts.head = node;
         parts.headRest = node.getLocalEulerAngles().clone();
-        parts.headZone = makeZone(node, 'head');
+        parts.headZone = makeZone(node, 'head', 'head');
+        addVol(node, 'head');
       } else if (nodeName === 'jaw') {
         parts.jaw = node;
         parts.jawRest = node.getLocalEulerAngles().clone();
+        addVol(node, 'head');
       } else if (nodeName.startsWith('leg_')) {
         parts.legs.push({
           n: node,
           off: LEG_PHASE[nodeName.slice(4, 6)] ?? 0,
           rest: node.getLocalEulerAngles().clone(),
-          len: Math.max(0.25, node.getLocalPosition().y),
         });
+        addVol(node, 'body');
+      } else if (nodeName.startsWith('shin_')) {
+        const key = nodeName.slice(5, 7);
+        parts.shins.push({
+          n: node,
+          off: LEG_PHASE[key] ?? 0,
+          back: key[0] === 'b',
+          rest: node.getLocalEulerAngles().clone(),
+        });
+        addVol(node, 'body');
       } else if (nodeName.startsWith('arm_')) {
         parts.arms.push({
           n: node,
           side: nodeName.endsWith('_l') ? 1 : -1,
           rest: node.getLocalEulerAngles().clone(),
         });
+        addVol(node, 'body');
+      } else if (nodeName === 'body' || nodeName === 'torso') {
+        parts.body = node;
+        parts.bodyRest = node.getLocalEulerAngles().clone();
+        addVol(node, 'body');
       } else if (nodeName.startsWith('sway_tail')) {
         parts.tail = node;
         parts.tailRest = node.getLocalEulerAngles().clone();
+        addVol(node, 'body');
       } else if (nodeName.startsWith('sway_quills')) {
         parts.quills = node;
+        addVol(node, 'body');
       } else if (nodeName.startsWith('weak_')) {
-        const weakZone = makeZone(node, nodeName.slice(5));
+        const weakZone = makeZone(node, nodeName.slice(5), 'weak');
         if (weakZone) {
           parts.weak.push(weakZone);
         }
       } else if (nodeName.startsWith('armor_')) {
-        const plate = makeZone(node, nodeName.slice(6));
+        // Plates are their mesh box, tested on their own (see rayHit), not as body volumes.
+        const plate = makeZone(node, nodeName.slice(6), 'armor');
         if (plate) {
-          plate.hp = plate.max = Math.max(20, mob.maxHp * HIT_ZONES.armorHp);
+          plate.hp = plate.hpMax = Math.max(20, mob.maxHp * HIT_ZONES.armorHp);
           parts.armor.push(plate);
         }
-      } else {
-        if (nodeName === 'muzzle') {
-          parts.muzzle = node;
-        }
+      } else if (nodeName === 'muzzle') {
+        parts.muzzle = node;
+      } else if (nodeName.startsWith('spinZ_') || (node === mob.model && isMeshNode(node))) {
+        addVol(node, 'body');
+      } else if (isMeshNode(node) && !nodeName.startsWith('glow_') && !nodeName.startsWith('bob_') && !nodeName.startsWith('deco_')) {
+        // Any other solid part counts as body (new models may add segments such as a neck).
+        addVol(node, 'body');
       }
       if (nodeName.startsWith('glow_') && !mob.baked) {
         this.engine.glowOf(node, mob.glow);
-      } else {
-        if (nodeName.startsWith('spinZ_')) {
-          mob.spin.push({
-            n: node,
-            ax: 1,
-          });
-        }
+      } else if (nodeName.startsWith('spinZ_')) {
+        mob.spin.push({
+          n: node,
+          ax: 1,
+        });
       }
     });
+    if (!parts.vols.length) {
+      // Placeholder box or an unusual model: one box of the table size.
+      parts.vols.push({
+        n: mob.model,
+        kind: 'body',
+        min: [-def.size[0], 0, -def.size[2]],
+        max: [def.size[0], def.size[1], def.size[2]],
+        c: {
+          n: mob.model,
+          inv: new Float32Array(16),
+          st: 0,
+        },
+      });
+    }
+    // A sore under a live plate is shielded by it.
+    for (const weak of parts.weak) {
+      weak.n.getWorldTransform().transformPoint(weak.c, _tmpVec2);
+      for (const plate of parts.armor) {
+        _tmpMat.copy(plate.n.getWorldTransform()).invert();
+        _tmpMat.transformPoint(_tmpVec2, _tmpVec);
+        if (pointBoxDist([_tmpVec.x, _tmpVec.y, _tmpVec.z], plate.min, plate.max) * scale <= weak.seen + 0.02) {
+          weak.cover = plate;
+          break;
+        }
+      }
+    }
+    // Broad phase: a sphere around every volume at rest, with room for poses.
+    let top = 0,
+      reach = 0;
+    const corners = [];
+    for (const vol of [...parts.vols, ...parts.armor]) {
+      const world = vol.n.getWorldTransform();
+      for (let c = 0; c < 8; c++) {
+        _tmpVec.set(c & 1 ? vol.max[0] : vol.min[0], c & 2 ? vol.max[1] : vol.min[1], c & 4 ? vol.max[2] : vol.min[2]);
+        world.transformPoint(_tmpVec, _tmpVec);
+        corners.push(_tmpVec.x - mob.x, _tmpVec.y - mob.y, _tmpVec.z - mob.z);
+        top = Math.max(top, _tmpVec.y - mob.y);
+      }
+    }
+    mob.boundY = top * 0.5;
+    for (let i = 0; i < corners.length; i += 3) {
+      reach = Math.max(reach, Math.hypot(corners[i], corners[i + 1] - mob.boundY, corners[i + 2]));
+    }
+    for (const weak of parts.weak) {
+      weak.n.getWorldTransform().transformPoint(weak.c, _tmpVec);
+      reach = Math.max(reach, weak.r + Math.hypot(_tmpVec.x - mob.x, _tmpVec.y - mob.y - mob.boundY, _tmpVec.z - mob.z));
+    }
+    // Room for rearing, lunges and reactions.
+    mob.boundR = reach * 1.25 + 0.4;
     if (!mob.colors.length) {
       mob.colors = ['#5b5a62', '#37363c'];
     }
@@ -308,7 +750,7 @@ class Mobs {
     const mat = this._flashMat('#fff3c4'),
       nodes = [];
     walkTree(mob.model, (node) => {
-      if (node.render && node.render.meshInstances.length) {
+      if (isMeshNode(node)) {
         nodes.push(node);
       }
     });
@@ -342,6 +784,12 @@ class Mobs {
     }
     mob.flashT = time;
   }
+  _unflash(mob) {
+    mob.flashT = 0;
+    for (const meshInst of mob.flashMis) {
+      meshInst.visible = false;
+    }
+  }
   zonePos(mob, zone, out = new pc.Vec3()) {
     return zone.n.getWorldTransform().transformPoint(zone.c, out);
   }
@@ -351,6 +799,33 @@ class Mobs {
   centre(mob, out = new pc.Vec3()) {
     return out.set(mob.x, mob.y + mob.def.size[1] * mob.sc * 0.5 + mob.air, mob.z);
   }
+  _inv(vol) {
+    if (vol.st !== this.stamp) {
+      vol.st = this.stamp;
+      _tmpMat.copy(vol.n.getWorldTransform()).invert();
+      vol.inv.set(_tmpMat.data);
+    }
+    return vol.inv;
+  }
+  // A sore reached deeper than WEAK_TOL behind the first body box still counts when nothing
+  // drawn is in front of it: the box was air there (recessed cores, mouths, throats).
+  _openTo(entered, t, plate, ox, oy, oz, dirX, dirY, dirZ) {
+    if (plate && rayVsLocalTris(this._inv(plate), nodeTris(plate.n), ox, oy, oz, dirX, dirY, dirZ, t - 0.005) >= 0) {
+      return false;
+    }
+    const seen = this._seenNodes || (this._seenNodes = new Set());
+    seen.clear();
+    for (let i = 0; i < entered.length; i += 2) {
+      const vol = entered[i];
+      if (entered[i + 1] >= t || seen.has(vol.n)) continue;
+      seen.add(vol.n);
+      if (rayVsLocalTris(this._inv(vol.c), nodeTris(vol.n), ox, oy, oz, dirX, dirY, dirZ, t - 0.005) >= 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+  // First beast along a ray, with the zone it was hit in. Returns the shared `_hit` or null.
   rayHit(ox, oy, oz, dirX, dirY, dirZ, maxDist, pad = 0, skip = null) {
     let hit = this._hit,
       bestT = maxDist,
@@ -358,66 +833,65 @@ class Mobs {
       bestZone = 'body',
       bestPart = null;
     for (const mob of this.list) {
-      if (!mob.alive || mob === skip || mob.spawnT > 0.4) continue;
-      const size = mob.def.size,
-        sc = mob.sc,
-        cy = mob.y + size[1] * sc * 0.5 + mob.air,
-        boundR = Math.max(size[0], size[1], size[2]) * sc * 1.9 + 1.2 + pad;
-      if (rayVsSphere(ox, oy, oz, dirX, dirY, dirZ, mob.x, cy, mob.z, boundR, bestT) < 0) continue;
-      let yawRad = mob.yaw * DEG2RAD3,
-        cos = Math.cos(yawRad),
-        sin = -Math.sin(yawRad),
-        boxT = rayVsOrientedBox(
-          ox,
-          oy,
-          oz,
-          dirX,
-          dirY,
-          dirZ,
-          mob.x,
-          cy,
-          mob.z,
-          size[0] * sc + pad,
-          size[1] * sc * 0.5 + pad,
-          size[2] * sc + pad,
-          cos,
-          sin,
-          bestT,
-        ),
-        mobZone = 'body',
-        mobPart = null,
-        mobT = boxT >= 0 ? boxT : 1 / 0,
-        parts = mob.parts,
-        testZone = (part, zoneKind) => {
-          if (!part.alive) {
-            return;
-          }
-          this.zonePos(mob, part, _tmpVec);
-          const sphereT = rayVsSphere(ox, oy, oz, dirX, dirY, dirZ, _tmpVec.x, _tmpVec.y, _tmpVec.z, part.r + pad, bestT);
-          if (
-            sphereT >= 0 &&
-            sphereT < mobT + (zoneKind === 'armor' ? 0.6 : zoneKind === 'weak' ? 0.45 : 0.3) &&
-            (zoneKind !== 'head' || mobZone === 'body')
-          ) {
-            mobT = Math.min(mobT, sphereT);
-            mobZone = zoneKind;
-            mobPart = part;
-          }
-        };
-      if (parts.headZone) {
-        testZone(parts.headZone, 'head');
+      if (!mob.alive || mob === skip) continue;
+      if (rayVsSphere(ox, oy, oz, dirX, dirY, dirZ, mob.x, mob.y + mob.boundY + mob.air, mob.z, mob.boundR + pad, bestT) < 0) continue;
+      const parts = mob.parts,
+        padLocal = pad / mob.sc;
+      let firstT = 1 / 0,
+        zone = 'body',
+        part = null;
+      const entered = this._entered || (this._entered = []);
+      entered.length = 0;
+      for (const vol of parts.vols) {
+        const t = rayVsLocalBox(this._inv(vol.c), vol.min, vol.max, padLocal, ox, oy, oz, dirX, dirY, dirZ, bestT);
+        if (t < 0) continue;
+        entered.push(vol, t);
+        if (t < firstT) {
+          firstT = t;
+          zone = vol.kind;
+          part = vol.kind === 'head' ? parts.headZone : null;
+        }
       }
-      for (const weakZone of parts.weak) {
-        testZone(weakZone, 'weak');
-      }
+      let specT = 1 / 0;
       for (const plate of parts.armor) {
-        testZone(plate, 'armor');
+        if (!plate.alive) continue;
+        const vol = plate,
+          t = rayVsLocalBox(this._inv(vol), vol.min, vol.max, padLocal, ox, oy, oz, dirX, dirY, dirZ, bestT);
+        if (t >= 0 && t < specT && (t <= firstT + ARMOR_TOL || (t < firstT + OPEN_DEPTH && this._openTo(entered, t, null, ox, oy, oz, dirX, dirY, dirZ)))) {
+          specT = t;
+          zone = 'armor';
+          part = plate;
+        }
       }
+      for (const weak of parts.weak) {
+        if (!weak.alive) continue;
+        const cover = weak.cover && weak.cover.alive ? weak.cover : null;
+        let t = rayVsLocalBox(this._inv(weak), weak.min, weak.max, padLocal, ox, oy, oz, dirX, dirY, dirZ, bestT);
+        if (!cover) {
+          this.zonePos(mob, weak, _tmpVec);
+          const sphereT = rayVsSphere(ox, oy, oz, dirX, dirY, dirZ, _tmpVec.x, _tmpVec.y, _tmpVec.z, weak.r + pad, bestT);
+          if (sphereT >= 0 && (t < 0 || sphereT < t)) {
+            t = sphereT;
+          }
+        }
+        // A sore under a live plate counts only where it is drawn and nothing (the plate
+        // included) is in front of it; an open sore also by its generous sphere.
+        if (
+          t >= 0 &&
+          (t < specT || (cover && part === cover)) &&
+          ((!cover && t <= firstT + WEAK_TOL) || (t < firstT + OPEN_DEPTH && this._openTo(entered, t, cover, ox, oy, oz, dirX, dirY, dirZ)))
+        ) {
+          specT = t;
+          zone = 'weak';
+          part = weak;
+        }
+      }
+      const mobT = Math.min(firstT, specT);
       if (mobT < bestT) {
         bestT = mobT;
         bestMob = mob;
-        bestZone = mobZone;
-        bestPart = mobPart;
+        bestZone = zone;
+        bestPart = part;
       }
     }
     return bestMob
@@ -458,14 +932,23 @@ class Mobs {
     }
     dealt = Math.max(1, Math.round(dealt));
     mob.hp -= dealt;
-    mob.lastHurtBy = opts.owner || null;
-    this._flash(mob, zone === 'armor' ? '#9fd0ee' : crit ? '#ffd75a' : '#fff3c4', crit ? 0.1 : 0.06);
-    mob.flinchV += (crit ? 9 : 5) * (mob.def.boss ? 0.25 : mob.def.elite ? 0.5 : 1);
-    if (opts.knock && !mob.def.boss && !mob.def.still) {
-      const knock = opts.knock / (mob.def.elite ? 3 : 1) / Math.max(0.6, mob.r);
-      mob.vx += (opts.dx || 0) * knock;
-      mob.vz += (opts.dz || 0) * knock;
+    // Burn ticks carry no owner: they must not wipe who the beast is angry with.
+    if (opts.owner) {
+      mob.lastHurtBy = opts.owner;
     }
+    const killed = mob.hp <= 0;
+    if (!opts.dot) {
+      this._flash(mob, zone === 'armor' ? '#9fd0ee' : crit ? '#ffd75a' : '#fff3c4', crit ? 0.1 : 0.06);
+      if (opts.x !== void 0 && zone !== 'armor' && !killed) {
+        this._spill(mob, opts.x, opts.y, opts.z, crit ? 5 : 3, opts.dx || 0, opts.dz || 0, 0.7);
+      }
+    }
+    const reaction = this.react(mob, dealt, {
+      ...opts,
+      zone: zone,
+      crit: crit,
+      killed: killed,
+    });
     if (opts.burn) {
       mob.burnT = 3;
       mob.burnDmg = Math.max(mob.burnDmg, opts.burn);
@@ -473,7 +956,7 @@ class Mobs {
     if (opts.slow) {
       mob.slowT = Math.max(mob.slowT, opts.slow);
     }
-    if (opts.stun && !mob.def.boss) {
+    if (opts.stun && !mob.def.boss && !killed) {
       mob.stunT = Math.max(mob.stunT, opts.stun);
       if (mob.state !== 'attack') {
         this._set(mob, 'stun');
@@ -482,7 +965,6 @@ class Mobs {
     if (mob.state === 'idle') {
       this._alert(mob, true);
     }
-    const killed = mob.hp <= 0;
     if (this.cb.hurt) {
       this.cb.hurt(mob, dealt, zone, killed, crit, opts);
     }
@@ -494,7 +976,109 @@ class Mobs {
       killed: killed,
       zone: zone,
       crit: crit,
+      stagger: reaction.stagger,
     };
+  }
+  // Hit reaction: flinch away from the hit, scaled by the share of health it took; head snap;
+  // knock-back capped by mass; stagger on heavy hits. Public: see the note at the top.
+  react(mob, dealt, opts = {}) {
+    const def = mob.def,
+      zone = opts.zone || 'body',
+      result = {
+        force: 0,
+        stagger: false,
+      };
+    if (!mob.alive && !opts.killed) {
+      return result;
+    }
+    let dx = opts.dx || 0,
+      dz = opts.dz || 0,
+      len = Math.hypot(dx, dz);
+    if (len < 1e-4 && opts.x !== void 0) {
+      dx = mob.x - opts.x;
+      dz = mob.z - opts.z;
+      len = Math.hypot(dx, dz);
+    }
+    if (len > 1e-4) {
+      dx /= len;
+      dz /= len;
+    } else {
+      dx = dz = 0;
+    }
+    const share = dealt / Math.max(1, mob.maxHp),
+      weight = def.still ? 0.15 : def.boss ? 0.3 : def.elite ? 0.6 : 1,
+      force = clamp(0.3 + share * 4, 0.3, 1.5) * weight * (opts.force ?? 1),
+      yawRad = mob.yaw * DEG,
+      along = dx * Math.sin(yawRad) + dz * Math.cos(yawRad),
+      side = dx * Math.cos(yawRad) - dz * Math.sin(yawRad);
+    result.force = force;
+    mob.kickPV += along * 260 * force;
+    mob.kickRV -= side * 200 * force;
+    mob.shoveV += along * 1.4 * force;
+    if (zone === 'head') {
+      mob.headKickV += 320 * force;
+    }
+    if (opts.knock && !def.boss && !def.still && (dx || dz)) {
+      const dv = Math.min(KNOCK_HIT, (opts.knock * 1.6) / mob.mass) / (def.elite ? 2.5 : 1);
+      mob.vx += dx * dv;
+      mob.vz += dz * dv;
+      const speed = Math.hypot(mob.vx, mob.vz),
+        cap = (mob.state === 'attack' && mob.atk && mob.atk.speed ? mob.atk.speed : def.speed) + KNOCK_OVER;
+      if (speed > cap) {
+        mob.vx *= cap / speed;
+        mob.vz *= cap / speed;
+      }
+    }
+    if (!opts.killed && !def.still && mob.state !== 'dying' && mob.spawnT <= 0) {
+      mob.poise += dealt;
+      let stagger = !!opts.stagger;
+      if (!stagger && mob.staggerCd <= 0) {
+        if (def.boss) {
+          // Bosses reel only when their sores are being punished.
+          stagger = zone === 'weak' && mob.poise >= mob.maxHp * 0.06;
+        } else {
+          const heavy = share >= (def.elite ? 0.12 : 0.25) || ((zone === 'weak' || zone === 'head') && share >= (def.elite ? 0.07 : 0.15));
+          stagger = heavy || mob.poise >= mob.maxHp * (def.elite ? 0.3 : 0.45);
+        }
+      }
+      if (stagger) {
+        this._stagger(mob, force);
+        result.stagger = true;
+      }
+    }
+    if (this.onHitReact) {
+      this.onHitReact(mob, {
+        dealt: dealt,
+        zone: zone,
+        crit: !!opts.crit,
+        killed: !!opts.killed,
+        stagger: result.stagger,
+        force: force,
+        dx: dx,
+        dz: dz,
+        x: opts.x,
+        y: opts.y,
+        z: opts.z,
+      });
+    }
+    return result;
+  }
+  _stagger(mob, force) {
+    const def = mob.def;
+    if (mob.state === 'attack' && mob.atk && mob.atk.kind === 'leap') {
+      return;
+    }
+    if (mob.state === 'attack' && mob.atk && mob.atk.kind === 'charge' && def.elite) {
+      return;
+    }
+    mob.seq = null;
+    mob.rear = mob.crouch = mob.bristle = 0;
+    mob.poise = 0;
+    mob.staggerT = def.boss ? 0.6 : def.elite ? 0.45 : mob.mass < 1.5 ? 0.35 : 0.5;
+    mob.staggerCd = mob.staggerT + (def.boss ? 6 : def.elite ? 2.2 : 1.1);
+    mob.kickPV -= 120 * Math.max(0.6, force);
+    mob.jawA = 1;
+    this._set(mob, 'stagger');
   }
   _breakArmor(mob, plate) {
     plate.alive = false;
@@ -505,7 +1089,7 @@ class Mobs {
     });
     this.fx.burst('spark', _tmpVec.x, _tmpVec.y, _tmpVec.z, 12, 1.4);
     this.fx.shake(0.25);
-    mob.flinchV += 12;
+    mob.kickPV -= 160;
     if (!mob.def.boss) {
       mob.stunT = 0.6;
       this._set(mob, 'stun');
@@ -516,7 +1100,8 @@ class Mobs {
   }
   blast(x, y, z, radius, dmg, opts = {}) {
     const hits = [];
-    for (const mob of this.list) {
+    // A copy: kills during the loop must not make the loop skip a neighbour.
+    for (const mob of this.list.slice()) {
       if (!mob.alive || mob === opts.skip) continue;
       const dist = Math.hypot(mob.x - x, mob.y + mob.def.size[1] * mob.sc * 0.5 - y, mob.z - z) - mob.r;
       if (dist > radius) continue;
@@ -528,6 +1113,7 @@ class Mobs {
         dx: (mob.x - x) / flatDist,
         dz: (mob.z - z) / flatDist,
         knock: opts.knock ?? 6,
+        blast: true,
       });
       hits.push(mob);
     }
@@ -539,37 +1125,202 @@ class Mobs {
     }
     mob.alive = false;
     mob.hp = 0;
-    const gibSize = mob.def.boss ? 3 : mob.def.elite ? 1.8 : mob.sc * Math.max(0.6, mob.def.size[1]),
-      pos = this.centre(mob),
-      finish = () => {
-        this.fx.gibs(pos.x, pos.y, pos.z, mob.colors, gibSize, mob.glowCols.length ? mob.glowCols : null);
-        if (mob.def.boom) {
-          this.fx.explode(pos.x, pos.y, pos.z, mob.def.boom[0], mob.glowCols[0] || '#3fe0d0');
-          if (this.cb.boom) {
-            this.cb.boom(mob, pos.x, pos.y, pos.z, mob.def.boom[0], mob.def.boom[1]);
-          }
-        }
-        if (mob.def.boss) {
-          this.fx.explode(pos.x, pos.y, pos.z, 9);
-          this.fx.burst('confetti', pos.x, pos.y + 2, pos.z, 40, 1.4);
-          this.fx.shake(1);
-        }
-        mob.e.destroy();
-        const index = this.list.indexOf(mob);
-        if (index >= 0) {
-          this.list.splice(index, 1);
-        }
-      };
+    const pos = this.centre(mob);
     if (this.cb.kill) {
       this.cb.kill(mob, opts, pos);
     }
     if (mob.def.boss) {
       mob.state = 'dying';
       mob.t = 0;
-      mob.dying = 1.3;
-      mob.done = finish;
+      mob.dying = BOSS_DEATH;
+      mob.killOpts = opts;
+      mob.puffT = 0;
+      if (this.cb.sfx) {
+        this.cb.sfx('death_boss', mob);
+      }
+      return;
+    }
+    this._die(mob, opts, pos);
+  }
+  // The beast breaks apart, spills, and (Shardlings) blows up. Removed from the list on the next update.
+  _die(mob, opts, pos) {
+    const def = mob.def,
+      size = def.boss ? 3 : def.elite ? 1.8 : clamp(mob.sc * def.size[1], 0.6, 1.6);
+    if (def.boom && !mob.noBoom) {
+      this.fx.explode(pos.x, pos.y, pos.z, def.boom[0], mob.glowCols[0] || '#3fe0d0');
+      if (this.cb.boom) {
+        this.cb.boom(mob, pos.x, pos.y, pos.z, def.boom[0], def.boom[1] * mob.dmgK);
+      }
+    }
+    let dx = opts.dx || 0,
+      dz = opts.dz || 0;
+    const len = Math.hypot(dx, dz);
+    if (len > 1e-4) {
+      dx /= len;
+      dz /= len;
+    }
+    this._spill(mob, pos.x, pos.y, pos.z, Math.round(12 + 12 * size), dx, dz, 0.8 + size * 0.35, true);
+    this._unflash(mob);
+    this._breakApart(mob, dx, dz, opts.blast ? 1.6 : def.boss ? 0.6 : 1);
+    if (mob.e) {
+      mob.e.destroy();
+      mob.e = null;
+    }
+    mob.state = 'dead';
+  }
+  // Goo or crystal in the colours of the beast's land.
+  _spill(mob, x, y, z, count, dx, dz, scale, death = false) {
+    const fx = this.fx,
+      colors = mob.gore,
+      crystal = mob.def.zone === 'shard' || mob.def.zone === 'any',
+      opts = {
+        colors: colors,
+        dir: dx || dz ? [dx, death ? 0.9 : 0.5, dz] : void 0,
+        angle: death ? 75 : 45,
+      };
+    if (crystal) {
+      fx.burst('shard', x, y, z, Math.ceil(count * 0.7), scale, opts);
+      if (death) {
+        fx.burst('stone', x, y, z, Math.ceil(count * 0.5), scale, {
+          colors: ['#4e4a59', '#2a2831', '#6a6478'],
+        });
+      }
     } else {
-      finish();
+      fx.burst('goo', x, y, z, count, scale, opts);
+      if (death) {
+        fx.burst('gib', x, y, z, Math.ceil(count * 0.35), scale * 0.8, {
+          colors: colors,
+        });
+      }
+    }
+  }
+  // Detach the part nodes into tumbling pieces (see _corpses).
+  _breakApart(mob, dx, dz, kick) {
+    const model = mob.model,
+      nodes = [],
+      hasMesh = (node) => {
+        let found = false;
+        walkTree(node, (child) => {
+          if (!found && child.name !== 'flash' && isMeshNode(child) && child.enabled) {
+            found = true;
+          }
+        });
+        return found;
+      },
+      take = (parent) => {
+        for (const child of parent.children.slice()) {
+          if (child.name !== 'flash' && child.enabled && hasMesh(child) && nodes.length < 14) {
+            nodes.push(child);
+          }
+        }
+      };
+    take(model);
+    if (mob.parts.body) {
+      take(mob.parts.body);
+    }
+    nodes.push(model);
+    const def = mob.def,
+      boss = !!def.boss,
+      cx = mob.x,
+      cy = mob.y + def.size[1] * mob.sc * 0.5,
+      cz = mob.z,
+      corpse = {
+        t: 0,
+        tumble: boss ? 1.7 : CORPSE_TUMBLE,
+        sink: boss ? 1.2 : CORPSE_SINK,
+        pieces: [],
+      };
+    for (const node of nodes) {
+      const own = isMeshNode(node) ? meshBox(node) : null,
+        world = node.getWorldTransform(),
+        wscale = world.getScale(_tmpVec2).clone(),
+        centre = own ? [(own.min[0] + own.max[0]) / 2, (own.min[1] + own.max[1]) / 2, (own.min[2] + own.max[2]) / 2] : [0, 0, 0],
+        half = own ? [(own.max[0] - own.min[0]) / 2, (own.max[1] - own.min[1]) / 2, (own.max[2] - own.min[2]) / 2] : [0.15, 0.15, 0.15],
+        rot = node.getRotation().clone(),
+        holder = ent('corpse_piece');
+      world.transformPoint(_tmpVec.set(centre[0], centre[1], centre[2]), _tmpVec);
+      const px = _tmpVec.x,
+        py = _tmpVec.y,
+        pz = _tmpVec.z;
+      this.corpseRoot.addChild(holder);
+      holder.setPosition(px, py, pz);
+      holder.setRotation(rot);
+      node.reparent(holder);
+      node.setLocalPosition(-centre[0] * wscale.x, -centre[1] * wscale.y, -centre[2] * wscale.z);
+      node.setLocalEulerAngles(0, 0, 0);
+      node.setLocalScale(wscale.x, wscale.y, wscale.z);
+      // Out from the body, along the killing hit, and up.
+      let ox = px - cx,
+        oz = pz - cz;
+      const olen = Math.hypot(ox, oz) || 1,
+        spread = boss ? 1.2 : 2.2,
+        push = (boss ? 1.2 : 2.4) * kick;
+      ox /= olen;
+      oz /= olen;
+      const sorted = half.slice().sort((a, b) => a - b),
+        ms = (wscale.x + wscale.y + wscale.z) / 3;
+      corpse.pieces.push({
+        e: holder,
+        x: px,
+        y: py,
+        z: pz,
+        vx: ox * spread * Math.random() + dx * push * (0.6 + Math.random() * 0.8) + mob.vx * 0.4,
+        vy: (boss ? 1.5 : 2.5) + Math.random() * (boss ? 2 : 3) + (py - cy) * 1.2,
+        vz: oz * spread * Math.random() + dz * push * (0.6 + Math.random() * 0.8) + mob.vz * 0.4,
+        wx: (Math.random() - 0.5) * (boss ? 160 : 520),
+        wy: (Math.random() - 0.5) * (boss ? 90 : 300),
+        wz: (Math.random() - 0.5) * (boss ? 160 : 520),
+        rest: Math.max(0.05, ((sorted[0] + sorted[1]) / 2) * ms * 0.85),
+        size: Math.max(0.2, sorted[2] * ms * 2),
+        bounced: 0,
+      });
+    }
+    this.corpses.push(corpse);
+  }
+  _corpses(dt) {
+    const level = this.level;
+    for (let i = this.corpses.length - 1; i >= 0; i--) {
+      const corpse = this.corpses[i];
+      corpse.t += dt;
+      if (corpse.t >= corpse.tumble + corpse.sink) {
+        for (const piece of corpse.pieces) {
+          piece.e.destroy();
+        }
+        this.corpses.splice(i, 1);
+        continue;
+      }
+      const sinking = corpse.t > corpse.tumble,
+        sinkK = sinking ? (corpse.t - corpse.tumble) / corpse.sink : 0;
+      for (const piece of corpse.pieces) {
+        if (!sinking) {
+          piece.vy -= GRAVITY * dt;
+          piece.x += piece.vx * dt;
+          piece.y += piece.vy * dt;
+          piece.z += piece.vz * dt;
+          const floor = (level.solids ? level.solids.floor(piece.x, piece.z, piece.y, 0.3, 0.2) : level.heightAt(piece.x, piece.z)) + piece.rest;
+          if (piece.y < floor) {
+            piece.y = floor;
+            if (piece.vy < 0) {
+              if (piece.vy < -3 && piece.bounced < 2) {
+                this.fx.burst('dust', piece.x, floor - piece.rest + 0.05, piece.z, 2, 0.5 + piece.size * 0.3);
+              }
+              piece.bounced++;
+              piece.vy = -piece.vy * 0.3;
+              piece.vx *= 0.55;
+              piece.vz *= 0.55;
+              piece.wx *= 0.45;
+              piece.wy *= 0.45;
+              piece.wz *= 0.45;
+            }
+          }
+          piece.e.setPosition(piece.x, piece.y, piece.z);
+          piece.e.rotate(piece.wx * dt, piece.wy * dt, piece.wz * dt);
+        } else {
+          piece.e.setPosition(piece.x, piece.y - sinkK * sinkK * piece.size, piece.z);
+          const k = 1 - sinkK * 0.45;
+          piece.e.setLocalScale(k, k, k);
+        }
+      }
     }
   }
   nearest(x, z, range, filter = null) {
@@ -634,6 +1385,21 @@ class Mobs {
     this.flow = new Uint16Array(GRID * GRID);
     this.flowT = 0;
     this._queue = new Int32Array(GRID * GRID);
+  }
+  // Whether a beast of radius r can stand at (x, z): inside the bounds, on an open nav cell,
+  // not inside a prop.
+  freeSpot(x, z, r = 0.6) {
+    const level = this.level;
+    if (Math.hypot(x, z) > (level.bounds || 100) - 2) {
+      return false;
+    }
+    if (this.blocked && this.blocked[clamp(Math.floor((z + HALF) / TILE), 0, GRID - 1) * GRID + clamp(Math.floor((x + HALF) / TILE), 0, GRID - 1)]) {
+      return false;
+    }
+    const probe = this._probe || (this._probe = { x: 0, z: 0 });
+    probe.x = x;
+    probe.z = z;
+    return !level.solids.resolve(probe, r, level.heightAt(x, z), 2, 0.5);
   }
   _flood(x, z) {
     const flow = this.flow,
@@ -725,6 +1491,13 @@ class Mobs {
   update(dt) {
     this.time += dt;
     this.baker.pulse(0.86 + 0.16 * Math.sin(this.time * 2.6));
+    // Dead beasts leave the list here, never in the middle of someone's loop over it.
+    for (let k = this.list.length - 1; k >= 0; k--) {
+      const mob = this.list[k];
+      if (!mob.alive && mob.state !== 'dying') {
+        this.list.splice(k, 1);
+      }
+    }
     const player = this.actors[0];
     if (this.flow && player) {
       this.flowT -= dt;
@@ -746,31 +1519,68 @@ class Mobs {
         }
       }
     }
+    this._corpses(dt);
+    this.stamp++;
   }
+  // A boss buckles: legs give, wounds burst, the ground shakes; then it breaks apart.
   _dying(mob, dt) {
     mob.t += dt;
-    const prog = mob.t / mob.dying;
-    mob.model.setLocalPosition((Math.random() - 0.5) * 0.25 * prog, 0, (Math.random() - 0.5) * 0.25 * prog);
-    if (Math.random() < dt * 14) {
-      const pos = this.centre(mob);
-      this.fx.burst(
-        'blast',
-        pos.x + (Math.random() - 0.5) * mob.r * 2,
-        pos.y + (Math.random() - 0.5) * 2,
-        pos.z + (Math.random() - 0.5) * mob.r * 2,
-        5,
-        0.8,
+    const prog = clamp(mob.t / mob.dying, 0, 1),
+      ease = prog * prog * (3 - 2 * prog),
+      height = mob.def.size[1] * mob.sc,
+      shakeK = 1 - prog * 0.6;
+    mob.model.setLocalPosition(
+      (Math.random() - 0.5) * 0.12 * shakeK,
+      -ease * height * 0.22,
+      (Math.random() - 0.5) * 0.12 * shakeK,
+    );
+    mob.model.setLocalEulerAngles(ease * 11 + Math.sin(mob.t * 7) * 2 * shakeK, 0, Math.sin(mob.t * 3.1) * 5 * ease);
+    for (const leg of mob.parts.legs) {
+      const front = leg.n.name.endsWith('fl') || leg.n.name.endsWith('fr');
+      leg.n.setLocalEulerAngles(leg.rest.x + (front ? -1 : 1) * ease * 28, leg.rest.y, leg.rest.z);
+    }
+    if (mob.parts.head) {
+      mob.parts.head.setLocalEulerAngles(mob.parts.headRest.x + ease * 24, mob.parts.headRest.y, mob.parts.headRest.z);
+    }
+    mob.puffT -= dt;
+    if (mob.puffT <= 0) {
+      mob.puffT = 0.16 + Math.random() * 0.1;
+      const vol = mob.parts.vols[(Math.random() * mob.parts.vols.length) | 0],
+        world = vol.n.getWorldTransform();
+      world.transformPoint(
+        _tmpVec.set(lerp(vol.min[0], vol.max[0], Math.random()), lerp(vol.min[1], vol.max[1], Math.random()), lerp(vol.min[2], vol.max[2], Math.random())),
+        _tmpVec,
       );
-      this._flash(mob, '#ffd75a', 0.05);
-      this.fx.shake(0.2);
+      this._spill(mob, _tmpVec.x, _tmpVec.y, _tmpVec.z, 8, 0, 0, 1.3);
+      this.fx.burst('dust', mob.x, mob.y + 0.2, mob.z, 4, 1.4, {
+        radius: mob.r,
+      });
+      this._flash(mob, '#ffd9a0', 0.05);
+      this.fx.shake(0.18 + 0.2 * prog);
     }
     if (mob.flashT > 0 && ((mob.flashT -= dt), mob.flashT <= 0)) {
-      for (const meshInst of mob.flashMis) {
-        meshInst.visible = false;
-      }
+      this._unflash(mob);
     }
     if (mob.t >= mob.dying) {
-      mob.done();
+      const pos = this.centre(mob);
+      this.fx.ring(mob.x, mob.y + 0.08, mob.z, mob.r * 0.5, mob.r * 4, {
+        color: '#efe0bf',
+        lit: true,
+        life: 0.7,
+        width: 0.6,
+      });
+      this.fx.burst('dust', mob.x, mob.y + 0.3, mob.z, 40, 2.4, {
+        radius: mob.r * 1.5,
+        speed: 1.6,
+      });
+      this.fx.burst('smoke', mob.x, mob.y + 1, mob.z, 12, 1.6, {
+        radius: mob.r,
+      });
+      this.fx.shake(1);
+      if (this.cb.sfx) {
+        this.cb.sfx('collapse', mob);
+      }
+      this._die(mob, mob.killOpts || {}, pos);
     }
   }
   _set(mob, state) {
@@ -780,11 +1590,24 @@ class Mobs {
   _alert(mob, fromHit) {
     if (mob.state === 'idle' && (this._set(mob, 'alert'), (mob.jawA = 1), this.cb.sfx && this.cb.sfx('alert', mob), !mob._woke)) {
       mob._woke = true;
+      this._intro(mob);
       for (const other of this.list) {
         if (other !== mob && other.alive && other.state === 'idle' && (other.x - mob.x) ** 2 + (other.z - mob.z) ** 2 < 324) {
           other._woke = true;
           this._alert(other, false);
         }
+      }
+    }
+  }
+  // Elites, alphas and bosses announce themselves once: a roar here, a banner from the run.
+  _intro(mob) {
+    if ((mob.def.elite || mob.def.boss || mob.alpha) && !mob.introduced) {
+      mob.introduced = true;
+      if (this.cb.sfx) {
+        this.cb.sfx('intro', mob);
+      }
+      if (this.cb.intro) {
+        this.cb.intro(mob);
       }
     }
   }
@@ -841,30 +1664,40 @@ class Mobs {
       this.fx.burst('fire', mob.x, mob.y + def.size[1] * mob.sc * 0.6, mob.z, 3, 0.7);
     }
     mob.slowT -= dt;
+    mob.staggerCd -= dt;
+    mob.poise = Math.max(0, mob.poise - mob.maxHp * 0.3 * dt);
     if (mob.spawnT > 0) {
+      // Climbing out of the ground: hittable, not yet acting.
       mob.spawnT -= dt;
-      const grow = clamp(1 - mob.spawnT / 0.5, 0.2, 1);
-      mob.model.setLocalScale(mob.sc * grow, mob.sc * grow, mob.sc * grow);
+      mob.y = level.heightAt(mob.x, mob.z);
       if (mob.spawnT <= 0) {
-        mob.model.setLocalScale(mob.sc, mob.sc, mob.sc);
-        this.fx.burst('dust', mob.x, mob.y + 0.2, mob.z, 8, 1 + mob.r * 0.5);
+        this.fx.burst('dust', mob.x, mob.y + 0.2, mob.z, 6, 1 + mob.r * 0.5);
       }
       return;
+    }
+    if (mob.introPending) {
+      mob.introPending = false;
+      this._intro(mob);
     }
     let speed = 0,
       moveX = 0,
       moveZ = 0,
       face = null,
+      turnLimited = false,
       way = this._way || (this._way = [0, 0]);
     switch (mob.state) {
       case 'idle': {
         mob.wanderT -= dt;
         if (mob.wanderT <= 0) {
           mob.wanderT = 3 + Math.random() * 5;
-          const ang = Math.random() * TAU2,
-            rad = Math.random() * mob.home.r;
-          mob.wx = mob.home.x + Math.sin(ang) * rad;
-          mob.wz = mob.home.z + Math.cos(ang) * rad;
+          const ang = Math.random() * TAU,
+            rad = Math.random() * mob.home.r,
+            wx = mob.home.x + Math.sin(ang) * rad,
+            wz = mob.home.z + Math.cos(ang) * rad;
+          if (this.freeSpot(wx, wz, mob.r)) {
+            mob.wx = wx;
+            mob.wz = wz;
+          }
         }
         const wanderDist = Math.hypot(mob.wx - mob.x, mob.wz - mob.z);
         if (wanderDist > 1 && !def.still) {
@@ -882,7 +1715,7 @@ class Mobs {
         break;
       }
       case 'alert':
-        face = [dirX, dirZ];
+        face = faceTo(dirX, dirZ);
         if (mob.t > 0.45) {
           this._set(mob, 'chase');
         }
@@ -890,6 +1723,11 @@ class Mobs {
       case 'stun':
         if (mob.t > mob.stunT) {
           mob.stunT = 0;
+          this._set(mob, 'chase');
+        }
+        break;
+      case 'stagger':
+        if (mob.t > mob.staggerT) {
           this._set(mob, 'chase');
         }
         break;
@@ -903,7 +1741,7 @@ class Mobs {
           const atk = def.attacks[j];
           if (!(mob.cool[j] > 0)) {
             if (atk.kind === 'summon') {
-              if ((atk.always || mob.hp < mob.maxHp * 0.8) && this.alive < (this.maxAlive || 16)) {
+              if ((atk.always || mob.hp < mob.maxHp * 0.8) && this.active < (this.maxAlive || 16)) {
                 atkIdx = j;
                 break;
               }
@@ -922,11 +1760,11 @@ class Mobs {
           }
         }
         if (atkIdx >= 0) {
-          this._windup(mob, atkIdx, tx, tz);
+          this._windup(mob, def.attacks[atkIdx], atkIdx, tx, tz);
           break;
         }
         if (def.still) {
-          face = [dirX, dirZ];
+          face = faceTo(dirX, dirZ);
           if (dist > 60) {
             this._set(mob, 'idle');
           }
@@ -938,55 +1776,61 @@ class Mobs {
           if (dist < def.keep * 0.65) {
             moveX = -dirX;
             moveZ = -dirZ;
+          } else if (dist > def.keep * 1.25) {
+            moveX = way[0];
+            moveZ = way[1];
           } else {
-            if (dist > def.keep * 1.25) {
-              moveX = way[0];
-              moveZ = way[1];
-            } else {
-              moveX = -dirZ * mob.orbit;
-              moveZ = dirX * mob.orbit;
-              speed *= 0.55;
-              if (Math.random() < dt * 0.4) {
-                mob.orbit = -mob.orbit;
-              }
+            moveX = -dirZ * mob.orbit;
+            moveZ = dirX * mob.orbit;
+            speed *= 0.55;
+            if (Math.random() < dt * 0.3) {
+              mob.orbit = -mob.orbit;
             }
           }
-          face = [dirX, dirZ];
-        } else if (def.circle && dist < def.circle * 1.4 && mob.cool[0] > 0.25) {
+          face = faceTo(dirX, dirZ);
+        } else if (def.circle && dist < def.circle * 1.4 && mob.cool[0] > 0.4) {
           const bias = clamp((dist - def.circle) / def.circle, -0.6, 0.6);
           moveX = -dirZ * mob.orbit + dirX * bias;
           moveZ = dirX * mob.orbit + dirZ * bias;
-          speed *= 0.85;
-          if (Math.random() < dt * 0.3) {
+          speed *= 0.8;
+          if (Math.random() < dt * 0.15) {
             mob.orbit = -mob.orbit;
           }
-          face = [dirX, dirZ];
+          face = faceTo(dirX, dirZ);
         } else if (def.strafe && dist < 12) {
           moveX = way[0] * 0.75 - dirZ * mob.orbit * 0.6;
           moveZ = way[1] * 0.75 + dirX * mob.orbit * 0.6;
-          if (Math.random() < dt * 0.5) {
+          if (Math.random() < dt * 0.4) {
             mob.orbit = -mob.orbit;
           }
-          face = [dirX, dirZ];
+          face = faceTo(dirX, dirZ);
         } else {
           const stopDist = mob.r + (target.radius || 0.4) + 0.5;
           if (dist > stopDist) {
             moveX = way[0];
             moveZ = way[1];
+            turnLimited = true;
           } else {
-            face = [dirX, dirZ];
+            face = faceTo(dirX, dirZ);
           }
-          if (def.jitter) {
-            const jitter = Math.sin(this.time * 5 + mob.id * 1.7) * def.jitter * 0.4;
-            moveX += -dirZ * jitter;
-            moveZ += dirX * jitter;
+        }
+        if (def.kamikaze && dist < 28) {
+          // The Shardling screams as it runs in: the horde is heard before it is seen.
+          mob.screamT -= dt;
+          if (mob.screamT <= 0) {
+            mob.screamT = 1 + Math.random() * 0.5;
+            if (this.cb.sfx) {
+              this.cb.sfx('kamikaze', mob);
+            }
+            this._flash(mob, '#3fe0d0', 0.08);
           }
         }
         if (def.blink) {
           mob.blinkT -= dt;
           if (mob.blinkT <= 0 && dist > def.blink[0] && dist < 24) {
             mob.blinkT = def.blink[1] * (0.6 + Math.random() * 0.8);
-            this._blink(mob, target);
+            this._windup(mob, BLINK_TELL, -1, tx, tz);
+            break;
           }
         }
         if (mob.def.pack && dist > 70) {
@@ -996,15 +1840,16 @@ class Mobs {
       }
       case 'windup': {
         const atk = mob.atk;
-        if (mob.t < atk.windup * 0.72 || atk.kind === 'bite') {
-          mob.aimX = tx + (target && target.vel ? target.vel.x * (atk.kind === 'mortar' || atk.kind === 'leap' ? 0.5 : 0) : 0);
-          mob.aimZ = tz + (target && target.vel ? target.vel.z * (atk.kind === 'mortar' || atk.kind === 'leap' ? 0.5 : 0) : 0);
+        if (mob.t < atk.windup * (atk.kind === 'bite' ? BITE_LOCK : AIM_LOCK)) {
+          const lead = atk.kind === 'mortar' || atk.kind === 'leap' ? 0.5 : 0;
+          mob.aimX = tx + (target && target.vel ? target.vel.x * lead : 0);
+          mob.aimZ = tz + (target && target.vel ? target.vel.z * lead : 0);
           mob.aimY = ty;
         }
         const aimDx = mob.aimX - mob.x,
           aimDz = mob.aimZ - mob.z,
           aimDist = Math.hypot(aimDx, aimDz) || 1;
-        face = [aimDx / aimDist, aimDz / aimDist];
+        face = faceTo(aimDx / aimDist, aimDz / aimDist);
         this._telegraph(mob, atk, dt);
         if (mob.t >= atk.windup) {
           this._strike(mob, atk);
@@ -1017,7 +1862,7 @@ class Mobs {
           moveX = mob.dirX;
           moveZ = mob.dirZ;
           speed = atk.speed;
-          face = [mob.dirX, mob.dirZ];
+          face = faceTo(mob.dirX, mob.dirZ);
           if (Math.random() < dt * 30) {
             this.fx.burst('dust', mob.x - mob.dirX * mob.r, mob.y + 0.15, mob.z - mob.dirZ * mob.r, 2, 1.2);
           }
@@ -1026,7 +1871,8 @@ class Mobs {
               if (
                 actor.alive &&
                 Math.hypot(actor.pos.x - mob.x, actor.pos.z - mob.z) < mob.r + actor.radius + 0.35 &&
-                Math.abs(actor.pos.y - mob.y) < def.size[1] * mob.sc
+                actor.pos.y - mob.y < def.size[1] * mob.sc + 0.3 &&
+                actor.pos.y - mob.y > -1
               ) {
                 mob.hitDone = true;
                 this._hurt(mob, actor, atk.dmg, 'charge');
@@ -1041,18 +1887,18 @@ class Mobs {
           }
         } else if (atk.kind === 'leap') {
           const prog = clamp(mob.t / mob.leapT, 0, 1);
-          mob.x = lerp(mob.fromX, mob.aimX, prog);
-          mob.z = lerp(mob.fromZ, mob.aimZ, prog);
+          mob.x = lerp(mob.fromX, mob.landX, prog);
+          mob.z = lerp(mob.fromZ, mob.landZ, prog);
           mob.air = 4 * 3.2 * prog * (1 - prog);
-          face = [mob.dirX, mob.dirZ];
+          face = faceTo(mob.dirX, mob.dirZ);
           if (prog >= 1) {
             mob.air = 0;
             this._shock(mob, atk.radius, atk.dmg, false);
             this._set(mob, 'recover');
           }
-        } else {
-          if (atk.kind === 'seq') {
-            face = [dirX, dirZ];
+        } else if (atk.kind === 'seq') {
+          face = faceTo(dirX, dirZ);
+          if (mob.seq) {
             mob.seq.gap -= dt;
             if (mob.seq.gap <= 0) {
               mob.seq.gap = mob.seq.a.gap || 0.15;
@@ -1065,6 +1911,8 @@ class Mobs {
           } else {
             this._set(mob, 'recover');
           }
+        } else {
+          this._set(mob, 'recover');
         }
         break;
       }
@@ -1074,21 +1922,45 @@ class Mobs {
         }
         break;
     }
+    this._move(mob, dt, speed, moveX, moveZ, turnLimited);
+    const vel = Math.hypot(mob.vx, mob.vz),
+      faceX = face ? face[0] : vel > 0.3 ? mob.vx / vel : null,
+      faceZ = face ? face[1] : vel > 0.3 ? mob.vz / vel : null;
+    if (faceX !== null && def.turn > 0 && mob.state !== 'stagger' && mob.state !== 'stun') {
+      const wantYaw = Math.atan2(faceX, faceZ) / DEG,
+        diff = ((wantYaw - mob.yaw + 540) % 360) - 180,
+        maxTurn = def.turn * dt * (mob.state === 'windup' ? 0.8 : 1);
+      mob.yaw += clamp(diff, -maxTurn, maxTurn);
+    }
+    mob.moveK = lerp(mob.moveK, clamp(vel / Math.max(1, def.speed), 0, 1.6), Math.min(1, dt * 8));
+    mob.gait += (vel * dt) / Math.max(0.6, def.size[2] * mob.sc * 1.5);
+  }
+  // Steering, acceleration, sub-stepped movement against props, ground following.
+  _move(mob, dt, speed, moveX, moveZ, turnLimited) {
+    const def = mob.def,
+      level = this.level,
+      leaping = mob.state === 'attack' && mob.atk && mob.atk.kind === 'leap',
+      charging = mob.state === 'attack' && mob.atk && mob.atk.kind === 'charge';
     if (mob.slowT > 0) {
       speed *= 0.6;
     }
-    if (def.still) {
+    if (def.still || leaping) {
       speed = 0;
     }
-    const moveSpeed = mob.state === 'attack' && mob.atk && mob.atk.kind === 'leap' ? 0 : speed,
-      moveLen = Math.hypot(moveX, moveZ);
+    const moveLen = Math.hypot(moveX, moveZ);
     if (moveLen > 1e-3) {
       moveX /= moveLen;
       moveZ /= moveLen;
+      if (turnLimited) {
+        // A beast runs where it faces: it slows down to turn instead of sliding sideways.
+        const yawRad = mob.yaw * DEG,
+          facing = moveX * Math.sin(yawRad) + moveZ * Math.cos(yawRad);
+        speed *= 0.4 + 0.6 * Math.max(0, facing);
+      }
     }
     let sepX = 0,
       sepZ = 0;
-    if (moveSpeed > 0 && mob.state !== 'attack') {
+    if (!def.still && !charging && !leaping) {
       for (const other of this.list) {
         if (other === mob || !other.alive) continue;
         const ox = mob.x - other.x,
@@ -1102,83 +1974,92 @@ class Mobs {
         }
       }
     }
-    const accel = mob.state === 'attack' ? 80 : 26,
-      wantVx = (moveX + sepX * 1.6) * moveSpeed,
-      wantVz = (moveZ + sepZ * 1.6) * moveSpeed,
-      blend = Math.min(1, (accel * dt) / Math.max(1, def.speed));
-    mob.vx += (wantVx - mob.vx) * blend;
-    mob.vz += (wantVz - mob.vz) * blend;
-    if (!(mob.state === 'attack' && mob.atk && mob.atk.kind === 'leap')) {
-      mob.x += mob.vx * dt;
-      mob.z += mob.vz * dt;
-      const hitOut = this._hitOut || (this._hitOut = {}),
-        pos =
-          this._pos ||
-          (this._pos = {
-            x: 0,
-            z: 0,
-          });
-      pos.x = mob.x;
-      pos.z = mob.z;
-      if (level.solids.resolve(pos, mob.r * 0.8, mob.y, def.size[1] * mob.sc, 0.5, hitOut)) {
-        mob.x = pos.x;
-        mob.z = pos.z;
-        if (
-          mob.state === 'attack' &&
-          mob.atk &&
-          mob.atk.kind === 'charge' &&
-          mob.vx * hitOut.nx + mob.vz * hitOut.nz < -mob.atk.speed * 0.45
-        ) {
-          mob.stunT = mob.atk.stun || 1.2;
-          this._set(mob, 'stun');
-          mob.vx = hitOut.nx * 3;
-          mob.vz = hitOut.nz * 3;
-          mob.flinchV += 14;
-          this.fx.burst('dust', mob.x, mob.y + 0.6, mob.z, 14, 1.5);
-          this.fx.burst(
-            hitOut.solid && hitOut.solid.surf === 'stone' ? 'stone' : 'chips',
-            mob.x - hitOut.nx * mob.r,
-            mob.y + 0.8,
-            mob.z - hitOut.nz * mob.r,
-            10,
-            1.3,
-          );
-          this.fx.shake(0.35);
-          if (this.cb.sfx) {
-            this.cb.sfx('crash', mob);
-          }
-          if (hitOut.solid && hitOut.solid.ref && hitOut.solid.ref.hurt) {
-            hitOut.solid.ref.hurt(200, {
-              owner: 'mob',
-            });
+    // Separation keeps working while standing (wind-ups, packs around the player), so beasts
+    // never merge into one blob.
+    const accel =
+        mob.state === 'attack' ? 70 : mob.state === 'windup' || mob.state === 'stagger' || mob.state === 'stun' ? 30 : mob.accel,
+      sepSpeed = Math.max(speed, 2.5) * 1.6,
+      wantVx = moveX * speed + sepX * sepSpeed,
+      wantVz = moveZ * speed + sepZ * sepSpeed;
+    let ax = wantVx - mob.vx,
+      az = wantVz - mob.vz;
+    const need = Math.hypot(ax, az),
+      maxDv = accel * dt;
+    if (need > maxDv) {
+      ax *= maxDv / need;
+      az *= maxDv / need;
+    }
+    mob.vx += ax;
+    mob.vz += az;
+    if (!leaping) {
+      const travel = Math.hypot(mob.vx, mob.vz) * dt,
+        stepLen = clamp(mob.r * 0.5, 0.15, 0.35),
+        steps = Math.min(10, Math.max(1, Math.ceil(travel / stepLen))),
+        hitOut = this._hitOut || (this._hitOut = {}),
+        pos = this._pos || (this._pos = { x: 0, z: 0 }),
+        height = def.size[1] * mob.sc,
+        maxR = (level.bounds || 100) - 1;
+      for (let s = 0; s < steps; s++) {
+        pos.x = mob.x + (mob.vx * dt) / steps;
+        pos.z = mob.z + (mob.vz * dt) / steps;
+        hitOut.solid = null;
+        if (level.solids.resolve(pos, mob.r * 0.85, mob.y, height, 0.5, hitOut)) {
+          if (charging && mob.vx * hitOut.nx + mob.vz * hitOut.nz < -mob.atk.speed * 0.45) {
+            mob.x = pos.x;
+            mob.z = pos.z;
+            this._crash(mob, hitOut);
+            break;
           }
         }
-      }
-      const maxR = (level.bounds || 100) - 1,
-        r = Math.hypot(mob.x, mob.z);
-      if (r > maxR) {
-        mob.x *= maxR / r;
-        mob.z *= maxR / r;
+        mob.x = pos.x;
+        mob.z = pos.z;
+        const r = Math.hypot(mob.x, mob.z);
+        if (r > maxR) {
+          mob.x *= maxR / r;
+          mob.z *= maxR / r;
+        }
       }
     }
-    mob.y = level.heightAt(mob.x, mob.z);
-    const vel = Math.hypot(mob.vx, mob.vz),
-      faceX = face ? face[0] : vel > 0.3 ? mob.vx / vel : null,
-      faceZ = face ? face[1] : vel > 0.3 ? mob.vz / vel : null;
-    if (faceX !== null && def.turn > 0) {
-      const wantYaw = Math.atan2(faceX, faceZ) / DEG2RAD3,
-        diff = ((wantYaw - mob.yaw + 540) % 360) - 180,
-        maxTurn = def.turn * dt * (mob.state === 'windup' ? 0.8 : 1);
-      mob.yaw += clamp(diff, -maxTurn, maxTurn);
+    // Ground: never below the terrain, fall (do not snap) when the ground drops away.
+    const ground = level.heightAt(mob.x, mob.z);
+    if (ground >= mob.y || leaping) {
+      mob.y = ground;
+      mob.fallV = 0;
+    } else {
+      mob.fallV += GRAVITY * dt;
+      mob.y = Math.max(ground, mob.y - mob.fallV * dt);
     }
-    mob.moveK = lerp(mob.moveK, clamp(vel / Math.max(1, def.speed), 0, 1.6), Math.min(1, dt * 8));
-    mob.gait += (vel * dt) / Math.max(0.6, def.size[2] * mob.sc * 1.5);
   }
-  _windup(mob, atkIdx, aimX, aimZ) {
-    const atk = mob.def.attacks[atkIdx];
+  _crash(mob, hitOut) {
+    mob.stunT = mob.atk.stun || 1.2;
+    this._set(mob, 'stun');
+    mob.vx = hitOut.nx * 3;
+    mob.vz = hitOut.nz * 3;
+    mob.kickPV -= 220;
+    this.fx.burst('dust', mob.x, mob.y + 0.6, mob.z, 14, 1.5);
+    this.fx.burst(
+      hitOut.solid && hitOut.solid.surf === 'stone' ? 'stone' : 'chips',
+      mob.x - hitOut.nx * mob.r,
+      mob.y + 0.8,
+      mob.z - hitOut.nz * mob.r,
+      10,
+      1.3,
+    );
+    this.fx.shake(0.35);
+    if (this.cb.sfx) {
+      this.cb.sfx('crash', mob);
+    }
+    if (hitOut.solid && hitOut.solid.ref && hitOut.solid.ref.hurt) {
+      hitOut.solid.ref.hurt(200, {
+        owner: 'mob',
+      });
+    }
+  }
+  _windup(mob, atk, atkIdx, aimX, aimZ) {
     mob.atk = atk;
-    mob.atkI = atkIdx;
-    mob.cool[atkIdx] = atk.cool * (0.85 + Math.random() * 0.3) + atk.windup;
+    if (atkIdx >= 0) {
+      mob.cool[atkIdx] = atk.cool * (0.85 + Math.random() * 0.3) + atk.windup;
+    }
     mob.aimX = aimX;
     mob.aimZ = aimZ;
     mob.hitDone = false;
@@ -1186,6 +2067,10 @@ class Mobs {
     this._set(mob, 'windup');
     if (this.cb.sfx) {
       this.cb.sfx('windup_' + atk.kind, mob);
+    }
+    if (atk.kind === 'bite' || atk.kind === 'burst') {
+      // Melee tells: a hot flash the moment it commits.
+      this._flash(mob, '#ff5a2e', 0.08);
     }
   }
   _telegraph(mob, atk, dt) {
@@ -1196,7 +2081,8 @@ class Mobs {
       mob.rear = Math.sin(Math.min(1, prog * 1.15) * Math.PI * 0.5);
       if (mob.ringT <= 0) {
         mob.ringT = 0.3;
-        fx.ring(mob.x, mob.y + 0.08, mob.z, atk.radius, atk.radius * 0.25, {
+        // Drawn at the true reach (the actor's radius is part of the test).
+        fx.ring(mob.x, mob.y + 0.08, mob.z, atk.radius + 0.38, (atk.radius + 0.38) * 0.25, {
           color: '#ff5a2e',
           life: 0.3,
           width: 0.16,
@@ -1205,8 +2091,8 @@ class Mobs {
     } else if (atk.kind === 'charge') {
       mob.crouch = Math.min(1, prog * 2);
       if (Math.random() < dt * 14) {
-        fx.burst('dust', mob.x - Math.sin(mob.yaw * DEG2RAD3) * mob.r, mob.y + 0.1, mob.z - Math.cos(mob.yaw * DEG2RAD3) * mob.r, 2, 1.1, {
-          dir: [-Math.sin(mob.yaw * DEG2RAD3), 0.6, -Math.cos(mob.yaw * DEG2RAD3)],
+        fx.burst('dust', mob.x - Math.sin(mob.yaw * DEG) * mob.r, mob.y + 0.1, mob.z - Math.cos(mob.yaw * DEG) * mob.r, 2, 1.1, {
+          dir: [-Math.sin(mob.yaw * DEG), 0.6, -Math.cos(mob.yaw * DEG)],
           angle: 30,
         });
       }
@@ -1222,7 +2108,7 @@ class Mobs {
       mob.crouch = Math.min(1, prog * 1.6);
       if (mob.ringT <= 0) {
         mob.ringT = 0.28;
-        fx.ring(mob.aimX, this.level.heightAt(mob.aimX, mob.aimZ) + 0.08, mob.aimZ, atk.radius, atk.radius * 0.3, {
+        fx.ring(mob.aimX, this.level.heightAt(mob.aimX, mob.aimZ) + 0.08, mob.aimZ, atk.radius + 0.38, (atk.radius + 0.38) * 0.3, {
           color: '#ff5a2e',
           life: 0.28,
           width: 0.14,
@@ -1233,6 +2119,10 @@ class Mobs {
       mob.jawA = Math.max(mob.jawA, prog);
     } else if (atk.kind === 'quill') {
       mob.bristle = Math.min(1, prog * 1.5);
+      if (mob.ringT <= 0) {
+        mob.ringT = 0.12;
+        this._flash(mob, '#ffe9a8', 0.04);
+      }
     } else if (atk.kind === 'spit' || atk.kind === 'mortar') {
       mob.jawA = Math.max(mob.jawA, prog);
       mob.rear = prog * 0.25;
@@ -1242,12 +2132,17 @@ class Mobs {
           colors: atk.kind === 'mortar' ? [atk.color, '#fffbe8'] : void 0,
         });
       }
-    } else if (atk.kind === 'burst') {
+    } else if (atk.kind === 'burst' || atk.kind === 'blink') {
+      // Fuse / blink: faster and faster teal pulses.
       if (mob.ringT <= 0) {
-        mob.ringT = 0.1;
-        this._flash(mob, '#3fe0d0', 0.05);
+        mob.ringT = lerp(0.14, 0.05, prog);
+        this._flash(mob, '#3fe0d0', 0.04);
+        if (atk.kind === 'blink') {
+          const pos = this.centre(mob, _tmpVec);
+          fx.burst('energy', pos.x, pos.y + 0.3, pos.z, 3, 0.9);
+        }
       }
-      mob.crouch = -prog * 0.5;
+      mob.crouch = atk.kind === 'burst' ? -prog * 0.5 : prog * 0.7;
     } else if (atk.kind === 'beam') {
       const muzzle = this._muzzle(mob),
         target = mob.target,
@@ -1277,11 +2172,9 @@ class Mobs {
           colors: [atk.color, '#fffbe8'],
         });
       }
-    } else {
-      if (atk.kind === 'summon') {
-        mob.rear = Math.sin(prog * Math.PI) * 0.6;
-        mob.jawA = 1;
-      }
+    } else if (atk.kind === 'summon') {
+      mob.rear = Math.sin(prog * Math.PI) * 0.6;
+      mob.jawA = 1;
     }
   }
   _strike(mob, atk) {
@@ -1295,24 +2188,36 @@ class Mobs {
     }
     switch (atk.kind) {
       case 'bite': {
-        const fwd = [Math.sin(mob.yaw * DEG2RAD3), Math.cos(mob.yaw * DEG2RAD3)];
+        // The jaws close where the target was when the aim locked (or closer): step out of
+        // that spot after the snarl and the bite misses.
+        const yawRad = mob.yaw * DEG,
+          fwdX = Math.sin(yawRad),
+          fwdZ = Math.cos(yawRad),
+          reach = atk.reach + mob.r * 0.5,
+          aimDist = Math.hypot(mob.aimX - mob.x, mob.aimZ - mob.z),
+          jawDist = Math.min(reach, Math.max(mob.r * 0.6, aimDist)),
+          jawX = mob.x + fwdX * jawDist,
+          jawZ = mob.z + fwdZ * jawDist;
         mob.lunge = 1;
         mob.jawA = 0;
         if (atk.lunge) {
-          mob.vx += fwd[0] * atk.lunge;
-          mob.vz += fwd[1] * atk.lunge;
+          mob.vx += fwdX * atk.lunge;
+          mob.vz += fwdZ * atk.lunge;
         }
         for (const actor of this.actors) {
           if (!actor.alive) continue;
-          const dx = actor.pos.x - mob.x,
-            dz = actor.pos.z - mob.z,
-            dist = Math.hypot(dx, dz);
+          const dy = actor.pos.y - mob.y;
           if (
-            dist < atk.reach + mob.r * 0.5 + 0.5 &&
-            (dx * fwd[0] + dz * fwd[1]) / (dist || 1) > 0.35 &&
-            Math.abs(actor.pos.y - mob.y) < mob.def.size[1] * mob.sc + 1
+            Math.hypot(actor.pos.x - jawX, actor.pos.z - jawZ) < BITE_JAWS + (actor.radius || 0.4) &&
+            dy < mob.def.size[1] * mob.sc + 0.6 &&
+            dy > -1
           ) {
             this._hurt(mob, actor, atk.dmg, 'bite');
+            if (atk.burn && actor.isPlayer) {
+              actor.burn = 2.5;
+              actor.burnDmg = atk.burn;
+              actor.burnT = 0.5;
+            }
           }
         }
         this._set(mob, 'recover');
@@ -1335,7 +2240,18 @@ class Mobs {
           len = Math.hypot(dx, dz) || 1;
         mob.dirX = dx / len;
         mob.dirZ = dz / len;
-        mob.leapT = clamp(len / 16, 0.45, 0.95);
+        // Land on open ground only: walk back from the aim point to the first free spot.
+        let land = len;
+        for (; land > 1 && !this.freeSpot(mob.x + mob.dirX * land, mob.z + mob.dirZ * land, mob.r * 0.85); land -= 0.75);
+        mob.landX = mob.x + mob.dirX * land;
+        mob.landZ = mob.z + mob.dirZ * land;
+        mob.leapT = clamp(land / 16, 0.45, 0.95);
+        // The landing ring stays up for the whole flight.
+        fx.ring(mob.landX, this.level.heightAt(mob.landX, mob.landZ) + 0.08, mob.landZ, atk.radius + 0.38, (atk.radius + 0.38) * 0.2, {
+          color: '#ff5a2e',
+          life: mob.leapT,
+          width: 0.18,
+        });
         this._set(mob, 'attack');
         break;
       }
@@ -1368,16 +2284,17 @@ class Mobs {
             this._hurt(mob, actor, atk.dmg * clamp(1.15 - dist / atk.radius, 0.3, 1), 'blast');
           }
         }
-        mob.def = {
-          ...mob.def,
-          boom: null,
-        };
+        mob.noBoom = true;
         this.kill(mob, {
           owner: null,
           self: true,
         });
         break;
       }
+      case 'blink':
+        this._blink(mob, target);
+        this._set(mob, 'recover');
+        break;
       case 'beam': {
         let muzzle = this._muzzle(mob),
           endX = mob.beamX,
@@ -1416,20 +2333,26 @@ class Mobs {
         break;
       }
       case 'summon': {
-        for (let i = 0; i < atk.count; i++) {
-          const ang = Math.random() * TAU2,
-            rad = mob.r + 2 + Math.random() * 3,
-            spawned = this.spawn(
-              atk.what === '@zone' ? mob.summons || 'rat' : atk.what,
-              mob.x + Math.sin(ang) * rad,
-              mob.z + Math.cos(ang) * rad,
-              {
-                alert: true,
-                from: 'den',
-              },
-            );
-          if (spawned && this.cb.summon) {
-            this.cb.summon(spawned, mob);
+        const kind = atk.what === '@zone' ? mob.summons : atk.what,
+          player = this.actors[0];
+        for (let i = 0; kind && i < atk.count; i++) {
+          // Around the summoner, on open ground, never on top of the player.
+          for (let attempt = 0; attempt < 8; attempt++) {
+            const ang = Math.random() * TAU,
+              rad = mob.r + 2 + Math.random() * 3,
+              sx = mob.x + Math.sin(ang) * rad,
+              sz = mob.z + Math.cos(ang) * rad;
+            if (player && Math.hypot(sx - player.pos.x, sz - player.pos.z) < 6) continue;
+            if (!this.freeSpot(sx, sz, (MOBS[kind] ? MOBS[kind].r : 0.6) * 0.9)) continue;
+            const spawned = this.spawn(kind, sx, sz, {
+              alert: true,
+              from: 'den',
+              yaw: (Math.atan2(sx - mob.x, sz - mob.z) / DEG + 360) % 360,
+            });
+            if (spawned && this.cb.summon) {
+              this.cb.summon(spawned, mob);
+            }
+            break;
           }
         }
         fx.ring(mob.x, mob.y + 0.1, mob.z, mob.r, mob.r + 6, {
@@ -1448,7 +2371,7 @@ class Mobs {
   _shock(mob, radius, dmg, groundOnly) {
     const fx = this.fx,
       ringY = mob.y + 0.08;
-    fx.ring(mob.x, ringY, mob.z, mob.r * 0.5, radius, {
+    fx.ring(mob.x, ringY, mob.z, mob.r * 0.5, radius + 0.38, {
       color: '#ffd9a0',
       life: 0.42,
       width: 0.5,
@@ -1472,12 +2395,12 @@ class Mobs {
     fx.shake(clamp(0.3 + radius * 0.05, 0.3, 0.9));
     for (const actor of this.actors) {
       if (!actor.alive) continue;
-      const dist = Math.hypot(actor.pos.x - mob.x, actor.pos.z - mob.z);
-      if (
-        !(dist > radius + actor.radius) &&
-        !(groundOnly && actor.pos.y - this.level.heightAt(actor.pos.x, actor.pos.z) > 0.7) &&
-        (this._hurt(mob, actor, dmg * clamp(1.2 - (dist / radius) * 0.6, 0.5, 1), 'slam'), actor.push)
-      ) {
+      const dist = Math.hypot(actor.pos.x - mob.x, actor.pos.z - mob.z),
+        above = actor.pos.y - mob.y;
+      // Slams travel along the ground: only feet high above the beast's ground clear them.
+      if (dist > radius + actor.radius || (groundOnly && above > SLAM_CLEAR) || above < -1.5) continue;
+      this._hurt(mob, actor, dmg * clamp(1.2 - (dist / radius) * 0.6, 0.5, 1), 'slam');
+      if (actor.push) {
         const pushK = 7 / (dist || 1);
         actor.push((actor.pos.x - mob.x) * pushK, 5, (actor.pos.z - mob.z) * pushK);
       }
@@ -1551,12 +2474,12 @@ class Mobs {
         life: flight + 1.5,
         from: mob,
       });
-      this.fx.ring(landX, landY + 0.08, landZ, atk.radius, atk.radius * 0.2, {
+      this.fx.ring(landX, landY + 0.08, landZ, atk.radius + 0.38, (atk.radius + 0.38) * 0.2, {
         color: '#ff5a2e',
         life: flight,
         width: 0.2,
       });
-      this.fx.ring(landX, landY + 0.07, landZ, atk.radius * 0.98, atk.radius, {
+      this.fx.ring(landX, landY + 0.07, landZ, atk.radius + 0.36, atk.radius + 0.38, {
         color: '#ff5a2e',
         life: flight,
         width: 0.1,
@@ -1566,12 +2489,27 @@ class Mobs {
       });
     }
   }
+  // Teleport to the target's flank, onto open ground only (several tries, else it stays).
   _blink(mob, target) {
-    const ang = Math.atan2(mob.x - target.pos.x, mob.z - target.pos.z) + (Math.random() < 0.5 ? 1 : -1) * (1.2 + Math.random()),
-      rad = 4 + Math.random() * 2,
-      nx = target.pos.x + Math.sin(ang) * rad,
-      nz = target.pos.z + Math.cos(ang) * rad,
-      pos = this.centre(mob);
+    if (!target) {
+      return;
+    }
+    const base = Math.atan2(mob.x - target.pos.x, mob.z - target.pos.z);
+    let nx = 0,
+      nz = 0,
+      found = false;
+    for (let attempt = 0; attempt < 10 && !found; attempt++) {
+      const ang = base + (Math.random() < 0.5 ? 1 : -1) * (1.1 + Math.random() * 1.1),
+        rad = 4.5 + Math.random() * 2;
+      nx = target.pos.x + Math.sin(ang) * rad;
+      nz = target.pos.z + Math.cos(ang) * rad;
+      found = this.freeSpot(nx, nz, mob.r * 0.9);
+    }
+    if (!found) {
+      mob.blinkT = 1.5;
+      return;
+    }
+    const pos = this.centre(mob);
     this.fx.burst('energy', pos.x, pos.y, pos.z, 14, 1.3);
     this.fx.bolt(pos.x, pos.y, pos.z, nx, this.level.heightAt(nx, nz) + 0.8, nz, '#3fe0d0', 0.08, 0.15, 0.4);
     mob.x = nx;
@@ -1579,8 +2517,9 @@ class Mobs {
     mob.y = this.level.heightAt(nx, nz);
     mob.vx = 0;
     mob.vz = 0;
+    mob.yaw = (Math.atan2(target.pos.x - nx, target.pos.z - nz) / DEG + 360) % 360;
     this.fx.burst('energy', nx, mob.y + 0.8, nz, 14, 1.3);
-    mob.cool[0] = Math.min(mob.cool[0], 0.35);
+    mob.cool[0] = Math.max(mob.cool[0], 0.45);
     if (this.cb.sfx) {
       this.cb.sfx('blink', mob);
     }
@@ -1595,14 +2534,21 @@ class Mobs {
   _pose(mob, dt) {
     const parts = mob.parts,
       def = mob.def,
-      clock = this.time + mob.id * 0.37;
+      level = this.level,
+      clock = this.time + mob.id * 0.37,
+      sdt = Math.min(dt, 1 / 30);
     if (mob.flashT > 0 && ((mob.flashT -= dt), mob.flashT <= 0)) {
-      for (const meshInst of mob.flashMis) {
-        meshInst.visible = false;
-      }
+      this._unflash(mob);
     }
-    mob.flinchV += (-mob.flinch * 180 - mob.flinchV * 16) * dt;
-    mob.flinch += mob.flinchV * dt;
+    // Reaction springs (stiff, a little under-damped: a jolt and a settle).
+    mob.kickPV += (-mob.kickP * 240 - mob.kickPV * 20) * sdt;
+    mob.kickP = clamp(mob.kickP + mob.kickPV * sdt, -30, 30);
+    mob.kickRV += (-mob.kickR * 240 - mob.kickRV * 20) * sdt;
+    mob.kickR = clamp(mob.kickR + mob.kickRV * sdt, -25, 25);
+    mob.shoveV += (-mob.shove * 200 - mob.shoveV * 22) * sdt;
+    mob.shove = clamp(mob.shove + mob.shoveV * sdt, -0.4, 0.4);
+    mob.headKickV += (-mob.headKick * 260 - mob.headKickV * 18) * sdt;
+    mob.headKick = clamp(mob.headKick + mob.headKickV * sdt, -40, 40);
     mob.lunge = Math.max(0, mob.lunge - dt * 4.5);
     if (mob.state !== 'windup') {
       mob.rear = lerp(mob.rear, 0, Math.min(1, dt * 9));
@@ -1610,19 +2556,41 @@ class Mobs {
       mob.bristle = lerp(mob.bristle, 0, Math.min(1, dt * 5));
       mob.jawA = Math.max(0, mob.jawA - dt * 2.2);
     }
+    // Lean with the ground under the body (pitch along it, roll across it).
+    if (!def.still) {
+      const yawRad = mob.yaw * DEG,
+        fx = Math.sin(yawRad),
+        fz = Math.cos(yawRad),
+        halfLen = Math.max(0.4, def.size[2] * mob.sc * 0.8),
+        halfWid = Math.max(0.3, def.size[0] * mob.sc * 0.8),
+        front = level.heightAt(mob.x + fx * halfLen, mob.z + fz * halfLen),
+        back = level.heightAt(mob.x - fx * halfLen, mob.z - fz * halfLen),
+        left = level.heightAt(mob.x + fz * halfWid, mob.z - fx * halfWid),
+        right = level.heightAt(mob.x - fz * halfWid, mob.z + fx * halfWid),
+        wantP = clamp(-Math.atan2(front - back, halfLen * 2) / DEG, -24, 24),
+        wantR = clamp(Math.atan2(left - right, halfWid * 2) / DEG, -16, 16);
+      mob.slopeP = lerp(mob.slopeP, mob.air > 0 ? 0 : wantP, Math.min(1, dt * 8));
+      mob.slopeR = lerp(mob.slopeR, mob.air > 0 ? 0 : wantR, Math.min(1, dt * 8));
+    }
     const moveK = mob.moveK,
       gait = mob.gait,
-      swing = (def.biped ? 22 : def.boss ? 20 : def.elite ? 24 : 34) * Math.min(1, moveK * 1.3);
+      swing = (def.biped ? 22 : def.boss ? 20 : def.elite ? 24 : 34) * Math.min(1, moveK * 1.3),
+      hasBody = !!parts.body;
     for (const leg of parts.legs) {
-      let phase = TAU2 * (gait + leg.off),
+      let phase = TAU * (gait + leg.off),
         legAng = swing * (Math.sin(phase) + 0.2 * Math.sin(2 * phase + 0.6));
-      if (mob.rear > 0 && (leg.n.name.endsWith('fl') || leg.n.name.endsWith('fr')) && !def.biped) {
+      if (mob.rear > 0 && (leg.n.name.endsWith('fl') || leg.n.name.endsWith('fr')) && !def.biped && !hasBody) {
         legAng += -mob.rear * 38;
       }
       leg.n.setLocalEulerAngles(leg.rest.x + legAng, leg.rest.y, leg.rest.z);
     }
+    for (const shin of parts.shins) {
+      // Knees fold on the swing forward; hocks the other way. Crouching bends both.
+      const lift = Math.max(0, Math.sin(TAU * (gait + shin.off) + 1.2)) * swing * 1.1 + mob.crouch * 22;
+      shin.n.setLocalEulerAngles(shin.rest.x + (shin.back ? lift : -lift), shin.rest.y, shin.rest.z);
+    }
     for (const arm of parts.arms) {
-      let armAng = -swing * 0.7 * Math.sin(TAU2 * (gait + (arm.side > 0 ? 0.5 : 0)));
+      let armAng = -swing * 0.7 * Math.sin(TAU * (gait + (arm.side > 0 ? 0.5 : 0)));
       if (mob.rear > 0) {
         armAng -= mob.rear * 150;
       }
@@ -1631,51 +2599,58 @@ class Mobs {
       }
       arm.n.setLocalEulerAngles(arm.rest.x + armAng, arm.rest.y, arm.rest.z);
     }
-    const bob = moveK * 0.05 * mob.sc * Math.abs(Math.sin(TAU2 * gait * 2)) + (1 - Math.min(1, moveK)) * 0.012 * Math.sin(clock * 1.8),
-      bodyRoll = mob.state === 'stun' ? Math.sin(clock * 9) * 7 : 0,
+    if (hasBody) {
+      // New models rear from a body pivot over the hind legs.
+      parts.body.setLocalEulerAngles(parts.bodyRest.x - mob.rear * 36, parts.bodyRest.y, parts.bodyRest.z);
+    }
+    const reeling = mob.state === 'stun' || mob.state === 'stagger',
+      bob = moveK * 0.05 * mob.sc * Math.abs(Math.sin(TAU * gait * 2)) + (1 - Math.min(1, moveK)) * 0.012 * Math.sin(clock * 1.8),
+      bodyRoll = (reeling ? Math.sin(clock * 9) * (mob.state === 'stagger' ? 4 : 7) : 0) + mob.slopeR + mob.kickR,
       bodyPitch =
-        -mob.rear * 26 +
+        -mob.rear * (hasBody ? 8 : 26) +
         mob.crouch * 7 +
         mob.lunge * -8 +
-        moveK * 2.2 * Math.sin(TAU2 * gait * 2 + 0.7) +
-        mob.flinch * 0.6 -
+        moveK * 2.2 * Math.sin(TAU * gait * 2 + 0.7) +
+        mob.slopeP +
+        mob.kickP -
         (mob.air > 0 ? 14 : 0),
-      shiftZ = mob.lunge * 0.5 * mob.sc - mob.crouch * 0.22 * mob.sc - mob.flinch * 4e-3,
-      squash = 1 - mob.crouch * 0.1 + mob.flinch * 3e-3;
-    mob.model.setLocalPosition(0, bob + mob.air + mob.rear * 0.18 * def.size[1] * mob.sc - mob.crouch * 0.06, shiftZ);
-    mob.model.setLocalEulerAngles(bodyPitch, 0, bodyRoll + mob.flinch * 0.35);
-    if (mob.spawnT <= 0) {
-      mob.model.setLocalScale(mob.sc * (1 + (1 - squash) * 0.5), mob.sc * squash, mob.sc * (1 + (1 - squash) * 0.5));
-    }
+      shiftZ = mob.lunge * 0.5 * mob.sc - mob.crouch * 0.22 * mob.sc + mob.shove,
+      squash = 1 - mob.crouch * 0.1,
+      height = def.size[1] * mob.sc,
+      riseK = mob.spawnT > 0 && mob.riseT > 0 ? 1 - mob.spawnT / mob.riseT : 1,
+      sink = (1 - riseK * riseK * (3 - 2 * riseK)) * height * 1.05;
+    mob.model.setLocalPosition(0, bob + mob.air + (hasBody ? 0 : mob.rear * 0.18 * height) - mob.crouch * 0.06 - sink, shiftZ);
+    mob.model.setLocalEulerAngles(bodyPitch, 0, bodyRoll);
+    mob.model.setLocalScale(mob.sc * (1 + (1 - squash) * 0.5), mob.sc * squash, mob.sc * (1 + (1 - squash) * 0.5));
     mob.e.setPosition(mob.x, mob.y, mob.z);
     mob.e.setEulerAngles(0, mob.yaw, 0);
     if (parts.head) {
       let headYaw = 0,
         headPitch = 0,
         target = mob.target;
-      if (target && mob.state !== 'idle' && mob.state !== 'stun') {
+      if (target && mob.state !== 'idle' && !reeling) {
         const dx = target.pos.x - mob.x,
           dz = target.pos.z - mob.z,
           dist = Math.hypot(dx, dz) || 1;
-        headYaw = clamp(((Math.atan2(dx, dz) / DEG2RAD3 - mob.yaw + 540) % 360) - 180, -42, 42);
-        headPitch = clamp(-Math.atan2(target.pos.y + 1.3 - (mob.y + def.size[1] * mob.sc * 0.8), dist) / DEG2RAD3, -24, 24);
-      } else {
-        if (mob.state === 'idle') {
-          headYaw = Math.sin(clock * 0.5) * 18;
-          headPitch = Math.sin(clock * 0.33) * 5;
-        } else {
-          if (mob.state === 'stun') {
-            headPitch = 22;
-            headYaw = Math.sin(clock * 6) * 10;
-          }
-        }
+        headYaw = clamp(((Math.atan2(dx, dz) / DEG - mob.yaw + 540) % 360) - 180, -42, 42);
+        headPitch = clamp(-Math.atan2(target.pos.y + 1.3 - (mob.y + def.size[1] * mob.sc * 0.8), dist) / DEG, -24, 24);
+      } else if (mob.state === 'idle') {
+        headYaw = Math.sin(clock * 0.5) * 18;
+        headPitch = Math.sin(clock * 0.33) * 5;
+      } else if (reeling) {
+        headPitch = mob.state === 'stagger' ? 10 : 22;
+        headYaw = Math.sin(clock * 6) * 10;
       }
       if (mob.state === 'windup' && mob.atk && mob.atk.kind === 'charge') {
         headPitch += 20;
       }
       mob.headYaw = lerp(mob.headYaw, headYaw, Math.min(1, dt * 7));
       mob.headPitch = lerp(mob.headPitch, headPitch, Math.min(1, dt * 7));
-      parts.head.setLocalEulerAngles(parts.headRest.x + mob.headPitch - mob.lunge * 14, parts.headRest.y + mob.headYaw, parts.headRest.z);
+      parts.head.setLocalEulerAngles(
+        parts.headRest.x + mob.headPitch - mob.lunge * 14 - mob.headKick,
+        parts.headRest.y + mob.headYaw,
+        parts.headRest.z,
+      );
     }
     if (parts.jaw) {
       parts.jaw.setLocalEulerAngles(
@@ -1687,7 +2662,7 @@ class Mobs {
     if (parts.tail) {
       parts.tail.setLocalEulerAngles(
         parts.tailRest.x - moveK * 8,
-        parts.tailRest.y + Math.sin(TAU2 * gait + 1) * 16 * Math.min(1, moveK) + Math.sin(clock * 1.4) * 6,
+        parts.tailRest.y + Math.sin(TAU * gait + 1) * 16 * Math.min(1, moveK) + Math.sin(clock * 1.4) * 6,
         parts.tailRest.z,
       );
     }
@@ -1699,8 +2674,8 @@ class Mobs {
       this.engine.animate(
         {
           spin: mob.spin,
-          bob: EMPTY2,
-          sway: EMPTY2,
+          bob: EMPTY,
+          sway: EMPTY,
           glow: mob.glow,
         },
         dt,
@@ -1710,5 +2685,5 @@ class Mobs {
     }
   }
 }
-var EMPTY2 = [];
+var EMPTY = [];
 export { Mobs };

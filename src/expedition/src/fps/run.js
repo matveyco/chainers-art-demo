@@ -1,4 +1,4 @@
-import { mulberry32, pick, clamp, lerp } from '../core/util.js';
+import { mulberry32, clamp, lerp } from '../core/util.js';
 import { ZONES, JOBS, THREAT, MOBS, PLAYER, SOLO_BONUS, xpToNext, PERKS } from './config.js';
 var TAU3 = Math.PI * 2;
 var PICKUPS = {
@@ -54,6 +54,8 @@ class Run {
     this.packT = 26;
     this.holdT = 0;
     this.waveT = 0;
+    this.wave = 0;
+    this.lanes = null;
     this.nests = [];
     this.target = null;
     this.prisoner = null;
@@ -149,41 +151,66 @@ class Run {
     level.root.find((node) => node.name === 'fp_crate_ammo' && node.solid && !node._ammo).forEach((node) => this._ammoCrate(node, null));
     this._goalMarks();
     this.say(this.def.verb, `${this.zone.name} \xB7 threat ${'\u25CF'.repeat(threat)}`);
+    mobs.cb.intro = (mob) => this._intro(mob);
   }
+  // An elite, alpha or boss has seen you: its name on the banner (the roar comes from the mob).
+  _intro(mob) {
+    if (this.g.run !== this || this.over) {
+      return;
+    }
+    const def = mob.def;
+    this.say(def.name, mob.alpha ? 'The pack leader' : def.title || '');
+    if (def.boss) {
+      this.g.hud.boss(mob);
+    }
+    this.g.fx.shake(def.boss ? 0.5 : 0.25);
+  }
+  // What nests breed: the land's fodder.
   _cheap() {
-    const kinds = this.zone.mobs.map(([kind]) => kind).filter((kind) => MOBS[kind].cost <= 3 && !MOBS[kind].still);
-    return kinds.length ? pick(kinds, this.r) : this.zone.mobs[0][0];
+    return this.zone.fodder || this.zone.mobs[0][0];
   }
-  compose(budget, allowElite = false) {
-    let pack = [],
-      zone = this.zone,
-      left = budget,
-      tries = 0;
-    for (
-      allowElite && budget >= MOBS[zone.elite].cost + 2 && this.r() < 0.5 && (pack.push(zone.elite), (left -= MOBS[zone.elite].cost));
-      left > 0.5 && tries++ < 30;
-
-    ) {
-      const affordable = zone.mobs.filter(([kind]) => MOBS[kind].cost <= left + 0.5);
+  // Spend a budget on a group: optionally the land's elite (half the time, or 'always'), then
+  // weighted picks from the land's table. A bigger beast is only bought if fodder still fits
+  // beside it, so small budgets buy groups (three wolves, or a quillback with a wolf) rather
+  // than one lone beast; after a pick the same kind is less likely, so groups mix. Turrets
+  // (`still`) only stand guard.
+  compose(budget, allowElite = false, guard = false) {
+    const zone = this.zone,
+      fodder = zone.fodder || zone.mobs[0][0],
+      fodderCost = MOBS[fodder].cost,
+      weights = new Map(zone.mobs),
+      pack = [];
+    let left = budget;
+    if (allowElite && budget >= MOBS[zone.elite].cost + 2 * fodderCost && (allowElite === 'always' || this.r() < 0.5)) {
+      pack.push(zone.elite);
+      left -= MOBS[zone.elite].cost;
+    }
+    for (let tries = 0; left > fodderCost - 0.5 && tries < 30; tries++) {
+      const affordable = zone.mobs.filter(([kind]) => {
+        const def = MOBS[kind];
+        if (def.cost > left + 0.5 || (def.still && !guard)) return false;
+        return kind === fodder || left - def.cost >= fodderCost - 0.5 || left < 2 * fodderCost;
+      });
       if (!affordable.length) break;
       let totalWeight = 0;
-      for (const [, weight] of affordable) {
-        totalWeight += weight;
+      for (const [kind] of affordable) {
+        totalWeight += weights.get(kind);
       }
       let roll = this.r() * totalWeight,
         kind = affordable[0][0];
-      for (const [entryKind, entryWeight] of affordable) {
-        roll -= entryWeight;
+      for (const [entryKind] of affordable) {
+        roll -= weights.get(entryKind);
         if (roll <= 0) {
           kind = entryKind;
           break;
         }
       }
+      weights.set(kind, weights.get(kind) * 0.45);
       const mobDef = MOBS[kind],
         packRange = mobDef.pack || [1, 1],
         count = Math.max(
           1,
-          Math.min(Math.floor(left / mobDef.cost), packRange[0] + Math.floor(this.r() * (packRange[1] - packRange[0] + 1))),
+          Math.min(Math.floor((left + 0.5) / mobDef.cost), packRange[0] + Math.floor(this.r() * (packRange[1] - packRange[0] + 1))),
         );
       for (let j = 0; j < count; j++) {
         pack.push(kind);
@@ -194,13 +221,13 @@ class Run {
   }
   _guards(site, budget) {
     const mobs = this.g.mobs;
-    this.compose(budget, this.threat >= 3 && site.kind !== 'den' && site.kind !== 'arena').forEach((kind, index) => {
-      for (let attempt = 0; attempt < 8; attempt++) {
+    this.compose(budget, this.threat >= 3 && site.kind !== 'den' && site.kind !== 'arena', true).forEach((kind, index) => {
+      for (let attempt = 0; attempt < 10; attempt++) {
         const angle = this.r() * TAU3,
           dist = 3 + this.r() * (site.r * 0.9),
           x = site.x + Math.sin(angle) * dist,
           z = site.z + Math.cos(angle) * dist;
-        if (!mobs.blocked[clamp(Math.floor((z + 128) / 2), 0, 127) * 128 + clamp(Math.floor((x + 128) / 2), 0, 127)]) {
+        if (mobs.freeSpot(x, z, MOBS[kind].r * (MOBS[kind].scale || 1))) {
           mobs.spawn(kind, x, z, {
             home: {
               x: site.x,
@@ -668,7 +695,10 @@ class Run {
       loot.medkit = 1;
     }
     this.dropLoot(pos.x, pos.y, pos.z, loot, mobDef.boss ? 2.4 : mobDef.elite ? 1.5 : 1);
-    this.addXp(mobDef.xp * THREAT.xp[threat] * (mob.alpha ? 2 : 1) * (game.squad.count ? 1 : SOLO_BONUS.xp));
+    // A Shardling that blew itself up on you pays no experience.
+    if (credited) {
+      this.addXp(mobDef.xp * THREAT.xp[threat] * (mob.alpha ? 2 : 1) * (game.squad.count ? 1 : SOLO_BONUS.xp));
+    }
     if (stats.leech && credited) {
       game.player.heal(4 * stats.leech);
     }
@@ -908,7 +938,9 @@ class Run {
         fn: () => {
           this.beacon.lit = true;
           this.holdT = THREAT.holdout[this.threat];
-          this.waveT = 1.5;
+          this.waveT = 2.5;
+          this.wave = 0;
+          this.lanes = this._lanes();
           game.fx.burst('fire', this.beacon.x, level.heightAt(this.beacon.x, this.beacon.z) + 3.8, this.beacon.z, 30, 1.6);
           game.fx.flash(this.beacon.x, level.heightAt(this.beacon.x, this.beacon.z) + 4, this.beacon.z, '#ff9a2e', 8, 40, 0.6);
           game.sfx.play('beacon');
@@ -927,9 +959,12 @@ class Run {
       if (Math.random() < dt * 5) {
         game.fx.burst('ember', this.beacon.x, fireY, this.beacon.z, 1, 1.2);
       }
-      if (this.waveT <= 0) {
-        this.waveT = 7;
-        this._pack(THREAT.pack[this.threat] * 0.75, drop, null, true);
+      // Keep the pressure on: when the field is nearly clear the next wave comes early.
+      if (this.wave > 0 && this.waveT > 2.5 && game.mobs.active <= 2) {
+        this.waveT = 2.5;
+      }
+      if (this.waveT <= 0 && this.holdT > 4) {
+        this.waveT = this._wave() ? THREAT.waveGap[this.threat] : 2;
       }
       if (this.holdT <= 0) {
         this._advance(this.steps.indexOf('Board the wagon'));
@@ -948,49 +983,167 @@ class Run {
       }
     }
   }
+  // A roaming pack (or the cage alarm): out of sight if it can be, never close to the player.
+  // Returns false when there was no room or no safe spot; the caller tries again later.
   _pack(budget, origin, message, close = false) {
     const game = this.g,
       player = game.player,
-      mobs = game.mobs;
-    if (mobs.alive >= mobs.maxAlive) {
-      return;
+      mobs = game.mobs,
+      room = (mobs.maxAlive || 16) - mobs.active;
+    if (room <= 0) {
+      return false;
     }
-    const pack = this.compose(budget, this.threat >= 3).slice(0, Math.max(1, mobs.maxAlive - mobs.alive));
+    const pack = this.compose(budget, this.threat >= 3).slice(0, room);
     if (!pack.length) {
-      return;
+      return false;
     }
-    let cx = origin ? origin.x : player.pos.x,
-      cz = origin ? origin.z : player.pos.z,
-      facing = Math.atan2(-Math.sin(player.yaw), -Math.cos(player.yaw)),
-      spawnX = cx,
-      spawnZ = cz;
-    for (let attempt = 0; attempt < 14; attempt++) {
-      const angle = facing + Math.PI + (this.r() - 0.5) * (attempt < 7 ? 2.4 : 6.2),
-        dist = (close ? 24 : 34) + this.r() * 14,
-        tryX = cx + Math.sin(angle) * dist,
-        tryZ = cz + Math.cos(angle) * dist;
-      if (
-        !(Math.hypot(tryX, tryZ) > (game.level.bounds || 100) - 4) &&
-        !mobs.blocked[clamp(Math.floor((tryZ + 128) / 2), 0, 127) * 128 + clamp(Math.floor((tryX + 128) / 2), 0, 127)] &&
-        !(Math.hypot(tryX - player.pos.x, tryZ - player.pos.z) < 18)
-      ) {
-        spawnX = tryX;
-        spawnZ = tryZ;
-        break;
-      }
+    const spot = this._spawnSpot(origin ? origin.x : player.pos.x, origin ? origin.z : player.pos.z, close ? 24 : 34, 14, true);
+    if (!spot) {
+      return false;
     }
-    pack.forEach((kind) => {
-      const angle = this.r() * TAU3,
-        offset = this.r() * 4;
-      mobs.spawn(kind, spawnX + Math.sin(angle) * offset, spawnZ + Math.cos(angle) * offset, {
-        alert: true,
-        from: 'den',
-      });
-    });
-    game.sfx.at('howl', spawnX, spawnZ, 1);
+    this._place(pack, spot.x, spot.z, 4);
+    game.sfx.at('howl', spot.x, spot.z, 1);
     if (message) {
       game.hud.toast(message, 'warn');
     }
+    return true;
+  }
+  // A spawn point `near`…`near + span` m from (cx, cz) on open ground. Never within 20 m of the
+  // player, and never within 32 m inside his view (no beast pops up in front of his gun).
+  _spawnSpot(cx, cz, near, span, behind = false) {
+    const game = this.g,
+      player = game.player,
+      mobs = game.mobs,
+      lookX = -Math.sin(player.yaw),
+      lookZ = -Math.cos(player.yaw),
+      facing = Math.atan2(lookX, lookZ);
+    for (let attempt = 0; attempt < 28; attempt++) {
+      const angle = behind && attempt < 10 ? facing + Math.PI + (this.r() - 0.5) * 2.4 : this.r() * TAU3,
+        dist = near + this.r() * span + (attempt > 14 ? 6 : 0),
+        x = cx + Math.sin(angle) * dist,
+        z = cz + Math.cos(angle) * dist;
+      if (!this._safeSpawn(x, z, 1)) continue;
+      return { x: x, z: z };
+    }
+    return null;
+  }
+  _safeSpawn(x, z, r) {
+    const player = this.g.player,
+      dx = x - player.pos.x,
+      dz = z - player.pos.z,
+      dist = Math.hypot(dx, dz);
+    if (dist < 20 || !this.g.mobs.freeSpot(x, z, r)) {
+      return false;
+    }
+    const inView = (dx * -Math.sin(player.yaw) + dz * -Math.cos(player.yaw)) / dist > Math.cos(55 * (Math.PI / 180));
+    return !(inView && dist < 32);
+  }
+  // Spread a group around a spot on open ground, facing the player.
+  _place(pack, x, z, spread, lineX = 0, lineZ = 0) {
+    const game = this.g,
+      mobs = game.mobs,
+      player = game.player,
+      spawned = [];
+    pack.forEach((kind, index) => {
+      let px = x,
+        pz = z;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const along = lineX || lineZ ? (index / Math.max(1, pack.length - 1) - 0.5) * 2 * spread + (this.r() - 0.5) * 1.5 : 0,
+          angle = this.r() * TAU3,
+          offset = lineX || lineZ ? this.r() * 2 : this.r() * spread,
+          tx = x + lineX * along + Math.sin(angle) * offset,
+          tz = z + lineZ * along + Math.cos(angle) * offset;
+        if (this._safeSpawn(tx, tz, MOBS[kind].r * (MOBS[kind].scale || 1))) {
+          px = tx;
+          pz = tz;
+          break;
+        }
+      }
+      const mob = mobs.spawn(kind, px, pz, {
+        alert: true,
+        from: 'den',
+        yaw: ((Math.atan2(player.pos.x - px, player.pos.z - pz) * 180) / Math.PI + 360) % 360,
+      });
+      if (mob) {
+        spawned.push(mob);
+      }
+    });
+    return spawned;
+  }
+  // Three approach lanes around the beacon, about 120° apart, 33–40 m out.
+  _lanes() {
+    const lanes = [],
+      start = this.r() * TAU3;
+    for (let i = 0; i < 3; i++) {
+      const base = start + (i * TAU3) / 3;
+      for (let attempt = 0; attempt < 16; attempt++) {
+        const angle = base + (this.r() - 0.5) * (attempt < 8 ? 0.6 : 1.6),
+          dist = 33 + this.r() * 7,
+          x = this.beacon.x + Math.sin(angle) * dist,
+          z = this.beacon.z + Math.cos(angle) * dist;
+        if (this.g.mobs.freeSpot(x, z, 1.2)) {
+          lanes.push({ x: x, z: z, angle: angle });
+          break;
+        }
+      }
+    }
+    return lanes;
+  }
+  // One hold-out wave: a bigger group from one announced lane — howls from that side, a toast
+  // naming the direction, a marker on screen and compass for a few seconds.
+  _wave() {
+    const game = this.g,
+      mobs = game.mobs,
+      threat = this.threat,
+      room = THREAT.holdCap[threat] - mobs.active;
+    if (room <= 0) {
+      return false;
+    }
+    const lanes = this.lanes && this.lanes.length ? this.lanes : this._lanes();
+    let lane = lanes[this.wave % Math.max(1, lanes.length)];
+    if (!lane || !this._safeSpawn(lane.x, lane.z, 1)) {
+      lane = lanes.find((other) => this._safeSpawn(other.x, other.z, 1));
+      if (!lane) {
+        const spot = this._spawnSpot(this.beacon.x, this.beacon.z, 30, 8);
+        if (!spot) {
+          return false;
+        }
+        lane = { x: spot.x, z: spot.z, angle: Math.atan2(spot.x - this.beacon.x, spot.z - this.beacon.z) };
+      }
+    }
+    this.wave++;
+    const last = this.holdT < THREAT.waveGap[threat] * 1.6,
+      // The last wave brings the land's elite from threat 2 (any wave from threat 4), on top
+      // of the horde rather than instead of it.
+      elite = (last && threat >= 2) || threat >= 4,
+      budget = THREAT.wave[threat] * (1 + 0.15 * (this.wave - 1)) + (elite && last ? MOBS[this.zone.elite].cost : 0),
+      pack = this.compose(budget, elite && last ? 'always' : elite).slice(0, room);
+    if (!pack.length) {
+      return false;
+    }
+    // A front across the lane, so the wave reads as one line coming in.
+    this._place(pack, lane.x, lane.z, Math.min(7, 2 + pack.length * 0.7), Math.cos(lane.angle), -Math.sin(lane.angle));
+    game.sfx.at('howl', lane.x, lane.z, 1, 120);
+    game.fx.later(0.35, () => game.sfx.at('howl', lane.x, lane.z, 0.8, 120));
+    game.sfx.play('warn', {
+      vol: 0.5,
+    });
+    game.fx.burst('dust', lane.x, game.level.heightAt(lane.x, lane.z) + 0.3, lane.z, 24, 2.2, {
+      radius: 5,
+    });
+    const bearing = ((Math.atan2(lane.x - this.beacon.x, -(lane.z - this.beacon.z)) * 180) / Math.PI + 360) % 360,
+      side = ['north', 'north-east', 'east', 'south-east', 'south', 'south-west', 'west', 'north-west'][Math.round(bearing / 45) % 8];
+    game.hud.toast(`${this.wave === 1 ? 'Here they come' : last ? 'Last wave' : 'Another wave'}: from the ${side}`, 'warn');
+    this.marks = this.marks.filter((mark) => mark.kind !== 'horde');
+    this.marks.push({
+      kind: 'horde',
+      x: lane.x,
+      z: lane.z,
+      y: 3,
+      label: 'Horde',
+      until: this.time + 6,
+    });
+    return true;
   }
   update(dt) {
     if (this.over) {
@@ -1001,11 +1154,14 @@ class Run {
     this.time += dt;
     this._pickups(dt);
     this._objective(dt);
+    if (this.marks.some((mark) => mark.until !== void 0 && mark.until < this.time)) {
+      this.marks = this.marks.filter((mark) => mark.until === void 0 || mark.until >= this.time);
+    }
     if (this.steps[this.step] !== 'Hold out' && this.steps[this.step] !== 'Board the wagon' && ((this.packT -= dt), this.packT <= 0)) {
       const ramp = clamp(this.time / 420, 0, 1);
       this.packT = THREAT.every[this.threat] * lerp(1, 0.6, ramp) * (0.8 + this.r() * 0.4);
-      if (this.time > 15) {
-        this._pack(THREAT.pack[this.threat] * lerp(0.8, 1.4, ramp), null, 'A pack has your scent');
+      if (this.time > 15 && !this._pack(THREAT.pack[this.threat] * lerp(0.8, 1.4, ramp), null, 'A pack has your scent')) {
+        this.packT = 5;
       }
     }
     if (player.dead) {

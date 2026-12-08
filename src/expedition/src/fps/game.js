@@ -28,6 +28,20 @@ var MOB_SOUNDS = {
   strike_mortar: 'spit',
   strike_summon: 'roar',
   strike_leap: 'roar',
+  // Every attack has a sound at the start of its wind-up (mobs.js).
+  windup_bite: 'alert',
+  windup_quill: 'whoosh',
+  windup_spit: 'charge_up',
+  windup_mortar: 'charge_up',
+  windup_burst: 'charge_up',
+  windup_summon: 'howl',
+  windup_blink: 'charge_up',
+  strike_charge: 'roar',
+  strike_burst: 'explode',
+  kamikaze: 'warn',
+  intro: 'roar',
+  death_boss: 'roar',
+  collapse: 'slam',
 };
 class Game {
   constructor({ engine: engine, seasons: seasons, input: input, sfx: sfx, meta: meta, studio: studio }) {
