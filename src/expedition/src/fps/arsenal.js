@@ -20,7 +20,8 @@ function weaponStats(id, level = 1, tune = null, playerStats = null) {
     1,
     Math.round(stats.mag * (stats.magK || 1) * (playerStats ? playerStats.mag : 1) * (level >= 2 ? 1.1 : 1) * (level >= 4 ? 1.1 : 1)),
   );
-  if (base.mag === 1 || base.mag === 2 || base.kind === 'beam') {
+  // Break actions, the beam's charge and the modelled magazines (six chambers, the five-round box) keep their size.
+  if (base.mag === 1 || base.mag === 2 || base.kind === 'beam' || base.fixedMag) {
     stats.mag = Math.round(base.mag * (stats.magK || 1));
   }
   stats.rpm = stats.rpm * (playerStats ? playerStats.rate : 1);
@@ -37,6 +38,8 @@ function weaponStats(id, level = 1, tune = null, playerStats = null) {
 var DEG2RAD = Math.PI / 180;
 var GUN = VIEW.gun;
 var RECOIL_STEP = 1 / 240;
+// Ground speed (m/s) below which the movement spread is zero: about 30 % of walk speed, as Counter-Strike does.
+var MOVE_DEADZONE = 1.6;
 var tmpA = new pc.Vec3();
 var tmpB = new pc.Vec3();
 var tmpRight = new pc.Vec3();
@@ -1088,20 +1091,23 @@ class Arsenal {
     }
   }
   // Cone half-angle in degrees for the next shot (the HUD draws exactly this).
+  // Aiming tightens only the still cone and the bloom; moving and jumping are added after it, so a scoped or
+  // aimed shot on the move is as wild as from the hip (Counter-Strike's AWP: stop to shoot). Below MOVE_DEADZONE
+  // the player counts as standing, so a counter-strafe gives a few accurate frames, not one.
   _spread(weapon) {
     const player = this.player,
       acc = weapon.spread,
       speed = player.sliding > 0 ? Math.max(player.speed, PLAYER.walk * 1.4) : player.speed,
-      walkK = clamp((speed - 0.3) / (PLAYER.walk - 0.3), 0, 1.5);
-    let cone = acc[0] + acc[1] * walkK;
+      walkK = clamp((speed - MOVE_DEADZONE) / (PLAYER.walk - MOVE_DEADZONE), 0, 1.5);
+    let move = acc[1] * walkK;
     if (!player.onGround) {
-      cone += acc[2] * (0.6 + 0.4 * Math.min(1, walkK));
+      move += acc[2] * (0.6 + 0.4 * Math.min(1, walkK));
     }
-    cone += this.bloom;
+    let cone = (acc[0] + this.bloom) * lerp(1, weapon.adsSpread ?? 0.5, this.ads) + move;
     if (player.crouching && player.sliding <= 0) {
       cone *= 0.8;
     }
-    return cone * lerp(1, weapon.adsSpread ?? 0.5, this.ads);
+    return cone;
   }
   get spread() {
     const weapon = this.W;
@@ -2015,7 +2021,8 @@ class Arsenal {
       parts = view.parts,
       rest = view.rest,
       fovK = Math.tan(player.fovBase * 0.5 * DEG2RAD) / Math.tan(VIEW.gunFov * 0.5 * DEG2RAD),
-      kickSpring = GUN.kickSpring,
+      // Heavy guns carry their own slower, softer return (config WEAPONS.<id>.kickSpring).
+      kickSpring = weapon.kickSpring || GUN.kickSpring,
       partSpring = GUN.partSpring;
     if (fovK !== this._K) {
       this._K = fovK;
