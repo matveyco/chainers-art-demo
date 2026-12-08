@@ -186,6 +186,14 @@ var VIEW_FIT = {
   arc: { hip: [0.235, -0.232, -0.6], turn: [1, 3, -3] },
 };
 var NO_OFFSET = [0, 0, 0];
+// Muzzle flash size per gun (the heavies flash big) and per rendered frame: [overall, cross / cone length,
+// cone width]. The shot frame is the biggest; after it the hot gas pushes out and thins.
+var FLASH_SIZE = { revolver: 1.2, nailer: 0.85, shotgun: 2.0, rifle: 1.5, launcher: 1.75 };
+var FLASH_FRAMES = [
+  [1, 1, 1],
+  [0.8, 1.25, 0.8],
+  [0.55, 1.5, 0.6],
+];
 // The screen shape VIEW_FIT is framed for (width / height).
 var HIP_ASPECT = 16 / 9;
 // How far (metres) the kick may push an aimed gun back towards the eye from its ADS position.
@@ -428,10 +436,11 @@ class ViewModel {
     }
     flash.enabled = false;
   }
-  // The painted flash (textures/muzzle.png, 4 frames of 64 px): a front star facing back down the barrel (frames 0
-  // and 1, rolled in 90 degree steps) and two crossed side cones along the barrel (frames 2 and 3, u = 0 at the
-  // muzzle). Alpha-tested and unlit on the view-model layer, drawn over the gun; the frames are picked
-  // at random on every shot (see Arsenal._animate).
+  // The painted flash (textures/muzzle.png, 4 frames of 64 px): facing back down the barrel a cross of four flame
+  // petals round a small white-hot core (the star frames 0 and 1, shrunk), and along the barrel a cone of hot gas,
+  // two crossed side cones (frames 2 and 3, u = 0 at the muzzle). Alpha-tested and unlit on the view-model layer,
+  // drawn over the gun; the variants are picked at random on every shot and play out over three frames (see
+  // Arsenal._animate).
   _buildFlashCards(sheet) {
     sheet.addressU = pc.ADDRESS_CLAMP_TO_EDGE;
     sheet.addressV = pc.ADDRESS_CLAMP_TO_EDGE;
@@ -481,11 +490,43 @@ class ViewModel {
         node.enabled = false;
         return node;
       },
-      F = 0.085,
+      F = 0.034,
       L = 0.24,
-      W = 0.06;
-    // front stars, in the plane across the bore
-    this.flashFront = [0, 1].map((frame) => card(frame, [[-F, -F, 0.005, 0, 0], [F, -F, 0.005, 1, 0], [F, F, 0.005, 1, 1], [-F, F, 0.005, 0, 1]]));
+      W = 0.06,
+      P = 0.12,
+      PW = 0.046;
+    // The front: a cross of four flame petals (the side-cone frames, u = 0 at the bore) in the plane across the
+    // bore, each tipped a little forward so the cross opens like a cone, round a small white-hot core (the star
+    // frame, shrunk). Two variants, the petals of unequal length so no two shots look alike.
+    this.flashFront = [
+      [2, [1, 0.72, 0.92, 0.66]],
+      [3, [0.78, 1, 0.7, 0.95]],
+    ].map(([frame, lengths], variant) => {
+      const set = ent('flash_cross');
+      flash.addChild(set);
+      const core = card(variant, [[-F, -F, 0.004, 0, 0], [F, -F, 0.004, 1, 0], [F, F, 0.004, 1, 1], [-F, F, 0.004, 0, 1]]);
+      core.reparent(set);
+      core.enabled = true;
+      lengths.forEach((k, i) => {
+        const a = (i * Math.PI) / 2,
+          ux = Math.cos(a),
+          uy = Math.sin(a),
+          vx = -uy,
+          vy = ux,
+          len = P * k,
+          tip = 0.004 + len * 0.35,
+          petal = card(frame, [
+            [-vx * PW, -vy * PW, 0.006, 0, 0],
+            [ux * len - vx * PW, uy * len - vy * PW, tip, 1, 0],
+            [ux * len + vx * PW, uy * len + vy * PW, tip, 1, 1],
+            [vx * PW, vy * PW, 0.006, 0, 1],
+          ]);
+        petal.reparent(set);
+        petal.enabled = true;
+      });
+      set.enabled = false;
+      return set;
+    });
     // side cones: one card in the bore's vertical plane, one in its horizontal plane
     this.flashSide = [2, 3].map((frame) => {
       const holder = ent('flash_side');
@@ -1308,8 +1349,10 @@ class Arsenal {
           speed: 0.6,
         });
       }
-      // The flash light sits half a metre out so it lights the world and only grazes the gun.
+      // The flash light sits half a metre out so it lights the world and only grazes the gun; a second, short one
+      // just behind the muzzle pulses on the gun and the hands.
       fx.flash(muzzle.x + aim.x * 0.5, muzzle.y + aim.y * 0.5, muzzle.z + aim.z * 0.5, '#ffb35a', heavy ? 6 : weapon.auto ? 2.4 : 3.8, 12, 0.07);
+      if (!this.scoped) fx.flash(muzzle.x - aim.x * 0.08, muzzle.y + 0.04, muzzle.z - aim.z * 0.08, '#ffc070', heavy ? 2.6 : weapon.auto ? 1 : 1.8, 0.9, 0.05);
       if (weapon.id === 'nailer') {
         this._ejectCasing(view, 'brass');
       }
@@ -1321,6 +1364,7 @@ class Arsenal {
       });
       fx.flash(muzzle.x + aim.x * 0.5, muzzle.y + aim.y * 0.5, muzzle.z + aim.z * 0.5, weapon.tracer, 3.5, 11, 0.08);
       if (weapon.kind === 'lob') {
+        fx.flash(muzzle.x - aim.x * 0.08, muzzle.y + 0.04, muzzle.z - aim.z * 0.08, '#ffc070', 2.6, 0.9, 0.06);
         fx.burst('gunsmoke', muzzle.x + aim.x * 0.5, muzzle.y + aim.y * 0.5, muzzle.z + aim.z * 0.5, 5, 2.2, {
           dir: [aim.x, aim.y + 0.3, aim.z],
           angle: 30,
@@ -2257,7 +2301,8 @@ class Arsenal {
         }
       }
     }
-    // Muzzle flash: at least GUN.flashFrames rendered frames, the first one full size.
+    // Muzzle flash: GUN.flashFrames rendered frames (at least), sized per gun. The shot frame is full size; then the
+    // core shrinks while the cross and the gas cone stretch out and thin (FLASH_FRAMES), the way a flash blooms.
     view.flashT -= dt;
     const flashOn = (view.flashT > 0 || view.flashN > 0) && !scoped;
     if (view.flash.enabled !== flashOn) {
@@ -2265,20 +2310,24 @@ class Arsenal {
     }
     if (flashOn) {
       const firstFrame = view.flashN >= GUN.flashFrames,
-        base = weapon.pellets > 1 ? 1.75 : weapon.id === 'rifle' ? 1.5 : weapon.id === 'launcher' ? 1.3 : weapon.id === 'nailer' ? 0.8 : weapon.kind === 'bullet' ? 1.1 : 0.9,
-        scale = base * (0.85 + Math.random() * 0.35) * (firstFrame ? 1 : 0.62);
+        frame = FLASH_FRAMES[Math.min(FLASH_FRAMES.length - 1, GUN.flashFrames - view.flashN)];
+      if (firstFrame) view.flashJit = 0.88 + Math.random() * 0.28;
+      const scale = (FLASH_SIZE[weapon.id] || (weapon.kind === 'bullet' ? 1.1 : 0.9)) * (view.flashJit || 1) * frame[0];
       view.flash.setLocalScale(scale, scale, scale);
       if (view.flashFront) {
-        // Painted cards: a new front star and side cone on the shot frame, the front rolled in 90 degree steps.
+        // Painted cards: a new cross and side cone on the shot frame, the cross square to the screen give or take
+        // a few degrees.
         if (firstFrame) {
           const front = Math.random() < 0.5 ? 0 : 1,
             side = Math.random() < 0.5 ? 0 : 1;
           view.flashFront.forEach((c, i) => (c.enabled = i === front));
           view.flashSide.forEach((c, i) => (c.enabled = i === side));
-          view.flashFront[front].setLocalEulerAngles(0, 0, ((Math.random() * 4) | 0) * 90);
+          view.flashFront[front].setLocalEulerAngles(0, 0, ((Math.random() * 4) | 0) * 90 + (Math.random() - 0.5) * 24);
           view.flashSide[side].setLocalEulerAngles(0, 0, Math.random() * 90);
-          view.flashSide[side].setLocalScale(1, 1, 0.8 + Math.random() * 0.5);
+          view.flashSideK = 0.85 + Math.random() * 0.45;
         }
+        for (const c of view.flashFront) if (c.enabled) c.setLocalScale(frame[1], frame[1], 1);
+        for (const c of view.flashSide) if (c.enabled) c.setLocalScale(frame[2] * 0.85, frame[2] * 0.85, (view.flashSideK || 1) * frame[1]);
       } else {
         view.flash.setLocalEulerAngles(0, 0, Math.random() * 360);
         view.flashTongue.setLocalScale(1, 1, 0.7 + Math.random() * 0.7);
