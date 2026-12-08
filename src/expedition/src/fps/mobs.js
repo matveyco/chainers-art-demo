@@ -7,6 +7,8 @@ import { rayVsSphere, rayVsOrientedBox } from './solids.js';
 import { MobBaker } from './bake.js';
 var DEG2RAD3 = Math.PI / 180;
 var TAU2 = Math.PI * 2;
+// fastest a mob can be knocked back (m/s); a ten-pellet shotgun blast used to reach ~80
+var KNOCK_MAX = 12;
 var LEG_PHASE = {
   fl: 0,
   br: 0.08,
@@ -462,9 +464,17 @@ class Mobs {
     this._flash(mob, zone === 'armor' ? '#9fd0ee' : crit ? '#ffd75a' : '#fff3c4', crit ? 0.1 : 0.06);
     mob.flinchV += (crit ? 9 : 5) * (mob.def.boss ? 0.25 : mob.def.elite ? 0.5 : 1);
     if (opts.knock && !mob.def.boss && !mob.def.still) {
-      const knock = opts.knock / (mob.def.elite ? 3 : 1) / Math.max(0.6, mob.r);
+      const knock = opts.knock / (mob.def.elite ? 3 : 1) / Math.max(0.6, mob.r),
+        before = Math.hypot(mob.vx, mob.vz);
       mob.vx += (opts.dx || 0) * knock;
       mob.vz += (opts.dz || 0) * knock;
+      // knock-back is added per pellet: cap what it can add up to (a charge keeps its speed)
+      const after = Math.hypot(mob.vx, mob.vz),
+        cap = Math.max(before, KNOCK_MAX);
+      if (after > cap) {
+        mob.vx *= cap / after;
+        mob.vz *= cap / after;
+      }
     }
     if (opts.burn) {
       mob.burnT = 3;
@@ -1109,20 +1119,28 @@ class Mobs {
     mob.vx += (wantVx - mob.vx) * blend;
     mob.vz += (wantVz - mob.vz) * blend;
     if (!(mob.state === 'attack' && mob.atk && mob.atk.kind === 'leap')) {
-      mob.x += mob.vx * dt;
-      mob.z += mob.vz * dt;
       const hitOut = this._hitOut || (this._hitOut = {}),
         pos =
           this._pos ||
           (this._pos = {
             x: 0,
             z: 0,
-          });
+          }),
+        // sub-steps of at most 0.3 m so fast mobs (charges, knock-back) cannot pass through cover
+        subSteps = Math.max(1, Math.ceil((Math.hypot(mob.vx, mob.vz) * dt) / 0.3));
+      let hit = false;
       pos.x = mob.x;
       pos.z = mob.z;
-      if (level.solids.resolve(pos, mob.r * 0.8, mob.y, def.size[1] * mob.sc, 0.5, hitOut)) {
-        mob.x = pos.x;
-        mob.z = pos.z;
+      for (let i = 0; i < subSteps; i++) {
+        pos.x += (mob.vx * dt) / subSteps;
+        pos.z += (mob.vz * dt) / subSteps;
+        if (level.solids.resolve(pos, mob.r * 0.8, mob.y, def.size[1] * mob.sc, 0.5, hitOut)) {
+          hit = true;
+        }
+      }
+      mob.x = pos.x;
+      mob.z = pos.z;
+      if (hit) {
         if (
           mob.state === 'attack' &&
           mob.atk &&
