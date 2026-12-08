@@ -513,6 +513,7 @@ class Panels {
         if (btn.dataset.sure) {
           this.close(false);
           if (game.run) {
+            game.run.gaveUp = true;
             game.run.end(false);
           }
         } else {
@@ -575,17 +576,14 @@ class Panels {
       meta = game.meta,
       sel = this.sel,
       best = meta.bestPick(),
+      // City's first expedition: an arrow bobs over the first camp until one has been attacked
+      first = meta.s.runs === 0 && meta.nextCamp() ? meta.nextCamp().id : null,
       pins = CAMPS.map((camp) => {
         const state = meta.campState(camp.id),
           info = meta.campInfo(camp.id),
           odds = meta.plan(camp.id, best).odds,
-          label =
-            state.state === 'empty'
-              ? `Back in ${plural(state.back, 'expedition', 'expeditions')}`
-              : camp.kind === 'lair'
-                ? info.name
-                : info.name;
-        return `<button class="m-pin ${camp.kind}" data-state="${camp.id === sel ? 'selected' : state.state === 'ready' ? 'ready' : state.state === 'empty' ? 'cleared' : 'locked'}" data-act="map-sel" data-arg="${camp.id}" style="left:${camp.map[0]}%;top:${camp.map[1]}%;--odds:${odds.color}" title="${escapeHtml(info.name)}, level ${camp.lvl}">
+          label = state.state === 'empty' ? `Back in ${plural(state.back, 'expedition', 'expeditions')}` : info.name;
+        return `<button class="m-pin ${camp.kind} ${camp.id === first ? 'first' : ''}" data-state="${camp.id === sel ? 'selected' : state.state === 'ready' ? 'ready' : state.state === 'empty' ? 'cleared' : 'locked'}" data-act="map-sel" data-arg="${camp.id}" style="left:${camp.map[0]}%;top:${camp.map[1]}%;--odds:${odds.color}" title="${escapeHtml(info.name)}, level ${camp.lvl}">
           <span class="tile"><i class="strip"></i>${icon(info.icon, 'm-st')}<b class="m-lv">${camp.kind === 'lair' ? 'B' : camp.lvl}</b></span><span class="lbl">${escapeHtml(label)}</span></button>`;
       }).join(''),
       // trails: from the outpost to each camp of a land in order, the lair after its camp
@@ -612,7 +610,7 @@ class Panels {
         <div class="map-sheet m-sheet">${lands}<svg class="trails" viewBox="0 0 1000 750" preserveAspectRatio="none">${trails.join('')}</svg>
           <div class="outpost" style="left:${MAP_OUTPOST[0]}%;top:${MAP_OUTPOST[1]}%">${icon('trail_lodge', 'm-st')}<span>Your outpost</span></div>
           ${pins}
-          <div class="legend"><span class="m-cap">Pins</span><div><i style="background:${ODDS[0].color}"></i>Looks easy<i style="background:${ODDS[1].color}"></i>You should win</div><div><i style="background:${ODDS[2].color}"></i>Just short<i style="background:${ODDS[3].color}"></i>Far too strong</div><div>Grey: cleared, back after expeditions</div><div class="keys"><span class="m-k">←</span><span class="m-k">→</span> walk \xB7 <span class="m-k">1</span>–<span class="m-k">8</span> camp \xB7 <span class="m-k">Enter</span> attack</div></div>
+          <div class="legend"><span class="m-cap">Pins</span><div><i style="background:${ODDS[0].color}"></i>Looks easy<i style="background:${ODDS[1].color}"></i>You should win</div><div><i style="background:${ODDS[2].color}"></i>Just short<i style="background:${ODDS[3].color}"></i>Far too strong</div><div>Grey: cleared, back after expeditions</div></div>
         </div>
         ${this._campPanel(sel, best)}
       </div></div>`;
@@ -631,7 +629,8 @@ class Panels {
     const foot =
       state.state === 'ready'
         ? `<div class="odds-line">${oddsTag(plan.odds)}<span>Your best squad at home: <b>${num(plan.power)}</b> against <b>${num(info.power)}</b></span></div>
-          <button class="m-btn red big" data-act="attack">Attack <span class="m-k">Enter</span></button>`
+          <button class="m-btn red big" data-act="attack">Attack <span class="m-k">Enter</span></button>
+          <div class="keys"><span class="m-k">←</span><span class="m-k">→</span> walk the pins \xB7 <span class="m-k">1</span>–<span class="m-k">8</span> a camp \xB7 <span class="m-k">Esc</span> close</div>`
         : `<div class="m-blocked">${escapeHtml(state.why)}</div>`;
     return `<aside class="camp-panel m-paper">
       <div class="cp-head"><span class="big-ico">${icon(info.icon, 'm-st')}</span><div><span class="m-cap ink">${escapeHtml(info.zone)} \xB7 ${camp.kind === 'lair' ? 'Boss lair' : 'Beast camp'}</span><h2>${escapeHtml(info.name)}</h2>
@@ -641,7 +640,7 @@ class Panels {
       <div class="cp-sec"><span class="m-cap ink">Possible rewards</span><div class="rewards">
         <div><span class="k olive">Guaranteed on a win</span><p>${icon('res_err')}<b>+${info.relics}</b> Relics</p><p>${icon('item_book')}<b>+${info.xp}</b> Hero XP</p>${info.shards ? `<p>${icon('pk_shard')}<b>+${info.shards}</b> Shards</p>` : ''}</div>
         <div><span class="k amber">Up to</span><p>${icon('pk_scrap')}<b>${info.stash}</b> Scrap</p><small>What your squad can carry home</small></div>
-        <div><span class="k navy">Chance</span><p>${icon('item_shard')}<b>${Math.round(info.frag.chance * 100)} %</b> ${plural(info.frag.n, 'fragment', 'fragments')}</p><small>${camp.kind === 'lair' ? 'of a hero not yet with you' : camp.type === 'rescue' ? 'the freed Chainer brings them' : 'of a random hero'}</small></div>
+        <div><span class="k navy">Chance</span><p>${icon('item_shard')}<b>${Math.round(info.frag.chance * 100)} %</b></p><small>${plural(info.frag.n, 'hero fragment', 'hero fragments')}${camp.kind === 'lair' ? ' of a hero not yet with you' : camp.type === 'rescue' ? ': the freed Chainer brings them' : ' of a random hero'}</small></div>
       </div></div>
       <div class="cp-foot">${foot}</div></aside>`;
   }
@@ -908,7 +907,7 @@ class Panels {
       perks = Object.entries(st.perks || {})
         .map(([id, n]) => `${PERKS[id] ? PERKS[id].name : id}${n > 1 ? ' \xD7' + n : ''}`)
         .join(', '),
-      sub = `${escapeHtml(info.name)} \xB7 ${escapeHtml(info.zone)} \xB7 Level ${info.level} \xB7 ${escapeHtml(job.verb)} \xB7 ${fmtClock(result.time)}${won ? '' : ` \xB7 you fell at “${escapeHtml(st.step || '')}”`}`,
+      sub = `${escapeHtml(info.name)} \xB7 ${escapeHtml(info.zone)} \xB7 Level ${info.level} \xB7 ${escapeHtml(job.verb)} \xB7 ${fmtClock(result.time)}${won ? '' : ` \xB7 ${st.gaveUp ? 'you gave up at' : 'you fell at'} “${escapeHtml(st.step || '')}”`}`,
       unlocks = (bank.unlocks || []).map((u) => `<div class="nothing ok">${escapeHtml(u.say)}</div>`).join('') +
         (bank.zoneOpened ? `<div class="nothing ok">A new land is open: ${escapeHtml(ZONES[bank.zoneOpened].name)}.</div>` : '');
     return `<div class="m-screen result-screen" data-outcome="${won ? 'win' : 'loss'}"><div class="card m-paper">

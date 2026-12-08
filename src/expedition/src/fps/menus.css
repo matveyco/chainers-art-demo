@@ -1892,10 +1892,14 @@
 .sheet-screen > .m-head {
   width: 100%;
 }
+.sheet-screen {
+  justify-content: center;
+}
 .m-paper.solo {
   width: 920px;
-  flex: 1;
-  min-height: 0;
+  flex: 0 1 auto;
+  min-height: 420px;
+  max-height: 100%;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -2709,4 +2713,30 @@
 #f-panel .payout .disclaimer {
   margin: 14px -24px 0;
   justify-content: center;
+}
+.camp-panel .keys {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink-2);
+}
+
+/* the first expedition's arrow over camp 1 */
+.m-pin.first::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: -34px;
+  margin-left: -12px;
+  border: 12px solid transparent;
+  border-top: 18px solid var(--tomato);
+  filter: drop-shadow(0 3px 0 #0b0704);
+  animation: m-bob 0.9s ease-in-out infinite alternate;
+}
+@keyframes m-bob {
+  to {
+    transform: translateY(-8px);
+  }
 }

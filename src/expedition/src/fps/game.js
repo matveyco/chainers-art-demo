@@ -1033,6 +1033,7 @@ class Game {
           standsTotal: run.supports ? run.supports.stand.total : 0,
           perks: { ...run.perks },
           step: run.steps[Math.min(run.step, run.steps.length - 1)],
+          gaveUp: !!run.gaveUp,
         },
         causes: run.causes(),
         forecast: run.wounded.forecast,
@@ -1079,7 +1080,8 @@ class Game {
       list.push(mark);
     }
     for (const use of this.run.use) {
-      if (use.mark) {
+      // a use that is gone for good (a hero bled out) leaves no marker
+      if (use.mark && !(use.can && use.can() === 'x')) {
         list.push(use.mark);
       }
     }

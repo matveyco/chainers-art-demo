@@ -93,7 +93,10 @@ class Run {
       meta = this.g.meta,
       info = this.offer.camp ? meta.campInfo(this.offer.camp) : null;
     this.info = info;
-    this.camp = info ? { id: info.id, name: info.name, level: info.level, tier: info.tier, power: info.power } : null;
+    // the contract's fields, plus what a win pays (for the Tab overlay's stakes)
+    this.camp = info
+      ? { id: info.id, name: info.name, level: info.level, tier: info.tier, power: info.power, relics: info.relics, xp: info.xp }
+      : null;
     this.baseLoss = plan ? lossShare(plan.power, plan.enemy, true) : 0;
     const troops = plan ? plan.count : 0;
     this.supports = troops
@@ -725,6 +728,16 @@ class Run {
       mobDef = mob.def;
     this.kills++;
     if (hit && hit.weapon === 'volley') this.volleyKills++;
+    // The HUD's kill line for what the squad does (the player's own kills it confirms itself), and big kills.
+    const killLine =
+      hit && hit.weapon === 'volley'
+        ? `Volley · ${mobDef.name}`
+        : hit && hit.owner && hit.owner.heroId
+          ? `${hit.owner.name} · ${mobDef.name}`
+          : hit && hit.owner === game.player && (mobDef.elite || mobDef.boss || mob.alpha)
+            ? `${mobDef.name} is down`
+            : null;
+    if (killLine && game.hud.killLine) game.hud.killLine(killLine);
     if (hit && hit.owner === game.player && (hit.zone === 'head' || hit.zone === 'weak')) this.headKills++;
     const credited = !hit || !hit.self;
     if (credited) {
