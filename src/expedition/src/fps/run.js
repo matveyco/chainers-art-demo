@@ -1,6 +1,6 @@
 import { mulberry32, clamp, lerp } from '../core/util.js';
 import { ZONES, JOBS, THREAT, MOBS, PLAYER, SOLO_BONUS, xpToNext, PERKS, SUPPORTS, WOUNDS, TROOP_ORDER, tierK } from './config.js';
-import { lossShare } from './meta.js';
+import { lossShare, splitWounds } from './meta.js';
 import { pc } from '../world/engine.js';
 var TAU3 = Math.PI * 2;
 // Game seconds the level-up panel waits after a boss kill: the 2.4 s buckle, the collapse and
@@ -1356,8 +1356,15 @@ class Run {
       dmg = V.dmg * game.mobs.scale.hp * this.plan.volleyK;
     this.volleyAt = { x: x, z: z, t: this.time + V.delay };
     this.marks.push({ kind: 'goal', x: x, z: z, y: 1.2, label: 'Volley', until: this.time + V.delay + V.pulses * V.gap });
-    game.fx.ring(x, y + 0.15, z, V.radius, V.radius * 0.96, { color: '#f2a93b', life: V.delay, width: 0.3 });
-    game.fx.ring(x, y + 0.15, z, 0.4, V.radius, { color: '#ff5636', life: V.delay, width: 0.14 });
+    // The target reads at 20 m and more: a thick rim that pulses three times (each pulse fades as it shrinks), tall
+    // enough to stand out of a sloped ground, the sweep inwards, and a column of light at the centre until the
+    // arrows land.
+    const pulse = V.delay / 3;
+    for (let k = 0; k < 3; k++) {
+      game.fx.ring(x, y + 0.15, z, V.radius, V.radius * 0.97, { color: '#f2a93b', life: pulse, delay: k * pulse, width: 0.9, height: 0.7 });
+    }
+    game.fx.ring(x, y + 0.15, z, 0.4, V.radius, { color: '#ff5636', life: V.delay, width: 0.3, height: 0.12 });
+    game.fx.ring(x, y + 3, z, 0.16, 0.16, { color: '#ffcf5a', life: V.delay + V.pulses * V.gap, width: 0.5, height: 6 });
     game.sfx.play('whoosh', { vol: 0.8 });
     game.hud.toast(`Volley called \xB7 ${volley.left} left`, 'good');
     if (game.hud.supportUsed) game.hud.supportUsed('volley');
@@ -1411,31 +1418,7 @@ class Run {
   // The share spread over the troop types by largest remainders: the total is round(sent × share), as City's
   // forecast, never a type rounded up on its own.
   _woundCounts(share) {
-    const byType = { inf: 0, arc: 0, cav: 0 },
-      sent = {};
-    let total = 0;
-    for (const type of TROOP_ORDER) {
-      sent[type] = this.plan ? this.plan.troops[type] || 0 : 0;
-      total += sent[type];
-    }
-    const count = Math.min(total, Math.round(total * share));
-    let left = count;
-    const rest = [];
-    for (const type of TROOP_ORDER) {
-      const exact = sent[type] * share;
-      byType[type] = Math.min(sent[type], Math.floor(exact));
-      left -= byType[type];
-      rest.push({ type: type, frac: exact - Math.floor(exact) });
-    }
-    rest.sort((a, b) => b.frac - a.frac);
-    for (const entry of rest) {
-      if (left <= 0) break;
-      if (byType[entry.type] < sent[entry.type]) {
-        byType[entry.type]++;
-        left--;
-      }
-    }
-    return { count: count - left, byType: byType };
+    return splitWounds(this.plan && this.plan.troops, share);
   }
   _loop(dt) {
     const game = this.g;

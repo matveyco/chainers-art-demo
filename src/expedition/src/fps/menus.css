@@ -5,7 +5,8 @@
   window (--mz, set by Panels); the small sheets (quartermaster, forge, perks, pause) stay centred.
 */
 #f-panel,
-#march {
+#march,
+#f-lock {
   --night-0: #0e0905;
   --night-1: #1a120b;
   --night-2: #241a11;
@@ -41,8 +42,12 @@
   background: var(--night-1);
 }
 /* a full-screen menu is a place of its own: the HUD (health, prompt, hint) does not show behind it */
-#ui:has(> #f-panel.mx) > .f-hud,
-#ui:has(> #march:not(.hide)) > .f-hud {
+#ui:has(> #f-panel.mx) > #hud,
+#ui:has(> #march:not(.hide)) > #hud {
+  visibility: hidden;
+}
+/* a small sheet (pause, perks) keeps the HUD, but a banner would sit on top of its title */
+#ui:has(> #f-panel:not(.hide)) > #hud #banner {
   visibility: hidden;
 }
 #f-panel {
@@ -1197,7 +1202,11 @@
 .troop-row .link {
   border: 0;
   background: transparent;
-  padding: 0;
+  /* a hit area of 64 x 36 (about 51 x 29 on a 1280 x 720 window) without growing the row */
+  min-width: 64px;
+  min-height: 36px;
+  margin: -12px 0;
+  padding: 0 10px;
   color: var(--ink);
   font-size: 12px;
   font-weight: 900;
@@ -2657,27 +2666,17 @@
 }
 
 /* ---- the small sheets in field paper ---- */
-#f-panel:not(.mx) {
-  background: rgba(14, 9, 5, 0.62);
-}
 #f-panel .f-sheet {
   animation: none;
-  border-radius: 8px;
-  border: 2px solid var(--ink);
-  box-shadow: 0 8px 0 #0b0704;
   color: var(--ink);
 }
 #f-panel .f-sheet h2 {
-  color: var(--ink);
   text-transform: uppercase;
   font-weight: 900;
 }
 #f-panel .f-sheet > .m-esc {
   position: absolute;
   right: 16px;
-  top: 16px;
-  border-color: var(--ink);
-  color: var(--ink);
   height: 36px;
 }
 #f-panel .f-sheet > .m-wallet {
@@ -2744,4 +2743,202 @@
   to {
     transform: translateY(-8px);
   }
+}
+
+/* ---- review fixes: chips, the squad sheet's warning, the tutorial's next step, the forge rows ---- */
+.m-chip.olive {
+  background: var(--olive);
+  padding: 6px 10px;
+}
+.m-pips {
+  display: inline-flex;
+  gap: 3px;
+}
+.m-pips i {
+  width: 14px;
+  height: 8px;
+  background: var(--paper-3);
+  box-shadow: inset 0 0 0 1px var(--ink-2);
+}
+.m-pips i.on {
+  background: var(--amber);
+}
+.mrow .nm .m-k {
+  margin-left: auto;
+}
+.camp-panel .rewards p.gift {
+  color: var(--navy);
+}
+/* wounded lost when this expedition ends: red, with the way to the hospital */
+.m-due {
+  margin: 0 22px;
+  display: grid;
+  grid-template-columns: 44px 1fr auto;
+  gap: 12px;
+  align-items: center;
+  padding: 8px 12px;
+  background: #f9dcd2;
+  border: 2px solid var(--tomato);
+  border-radius: 4px;
+  color: var(--tomato-d);
+}
+.m-due img.m-st {
+  width: 44px;
+  height: 44px;
+}
+.m-due b {
+  display: block;
+  font-size: 14px;
+  font-weight: 900;
+}
+.m-due small {
+  font-size: 12px;
+  font-weight: 700;
+}
+.m-due .m-btn {
+  height: 38px;
+  font-size: 12px;
+}
+/* inside the hospital: the guided chain's next station */
+.m-next {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 22px;
+  background: #fde8bf;
+  border-bottom: 2px solid var(--amber-lip);
+}
+.m-next .m-cap {
+  color: var(--amber-lip);
+}
+.m-next b {
+  flex: 1;
+  font-size: 15px;
+  font-weight: 900;
+}
+.m-next .m-btn {
+  height: 40px;
+}
+/* the pause sheet's give-up price */
+#f-panel .f-sheet .m-price {
+  margin: 10px 0 0;
+  padding: 8px 12px;
+  background: #f9dcd2;
+  border: 2px solid var(--tomato);
+  border-radius: 4px;
+  color: var(--tomato-d);
+  font-size: 14px;
+  font-weight: 900;
+}
+#f-panel .f-sheet .m-price.hide {
+  display: none;
+}
+.sheet-screen .m-paper.solo .foot .m-k {
+  vertical-align: baseline;
+}
+
+/* ---- the small sheets (pause, perks, payout) and the first card: field paper on the night tokens ---- */
+#f-panel:not(.mx) {
+  background: rgba(14, 9, 5, 0.72);
+}
+#f-panel .f-sheet {
+  background: var(--paper);
+  border: 2px solid var(--ink);
+  border-radius: 8px;
+  box-shadow: 0 6px 0 #0b0704;
+  padding-top: 0;
+}
+/* the title sits in the dark bark band of the stations (hospital, pool) */
+#f-panel .f-sheet h2 {
+  margin: 0 -24px 14px;
+  padding: 22px 170px 18px 24px;
+  background: var(--night-2);
+  color: var(--paper);
+  border-bottom: 2px solid var(--ink);
+  font-size: 28px;
+  line-height: 1;
+}
+#f-panel .f-sheet h2 + p {
+  margin-top: 0;
+}
+#f-panel .f-sheet > .m-esc {
+  top: 14px;
+  border-color: var(--paper);
+  color: var(--paper);
+}
+#f-panel .f-sheet > .m-esc:hover {
+  background: rgba(255, 251, 232, 0.12);
+}
+#f-panel .f-sheet.payout h2 {
+  padding-right: 24px;
+}
+#f-panel .f-card {
+  background: var(--paper-2);
+  border: 2px solid var(--ink);
+  border-radius: 4px;
+  box-shadow: 0 4px 0 #0b0704;
+}
+#f-panel .f-card.pick:hover {
+  background: var(--paper);
+  box-shadow: 0 0 0 3px var(--amber), 0 4px 0 #0b0704;
+}
+#f-panel .f-card h4 {
+  text-transform: uppercase;
+  font-weight: 900;
+}
+#f-panel .f-key,
+#f-lock .f-key {
+  border-radius: 3px;
+}
+#f-panel .f-set input[type='range'] {
+  accent-color: var(--ink);
+}
+#f-lock {
+  background: rgba(14, 9, 5, 0.55);
+  font-family: 'Geologica', 'Trebuchet MS', system-ui, sans-serif;
+}
+#f-lock .card {
+  background: var(--paper);
+  color: var(--ink);
+  border: 2px solid var(--ink);
+  border-radius: 8px;
+  box-shadow: 0 6px 0 #0b0704;
+  padding: 0 24px 20px;
+  overflow: hidden;
+}
+#f-lock h2 {
+  margin: 0 -24px 12px;
+  padding: 18px 24px 14px;
+  background: var(--night-2);
+  color: var(--paper);
+  border-bottom: 2px solid var(--ink);
+  font-size: 26px;
+  font-weight: 900;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+}
+#f-lock p {
+  color: var(--ink-2);
+}
+/* the forge's seven rows fit a 720p window without scrolling */
+.m-paper.solo.compact .mrow {
+  grid-template-columns: 52px 1fr auto;
+  padding: 7px 12px;
+  margin: 6px 22px;
+}
+.m-paper.solo.compact .mrow .ico {
+  width: 52px;
+  height: 52px;
+}
+.m-paper.solo.compact .mrow .ico img {
+  width: 56px;
+  height: 56px;
+}
+.m-paper.solo.compact .band {
+  padding: 10px 22px;
+}
+.m-paper.solo.compact .band img {
+  width: 52px;
+  height: 52px;
 }

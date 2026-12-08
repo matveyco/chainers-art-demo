@@ -150,15 +150,110 @@ test('the first win: Relics, Hero XP, 10 Vela fragments, at least the forecast w
   assert.equal(meta.campState('camp1').state, 'empty');
   assert.equal(bank.haul, 70, 'Rook + 5 Infantry carry 70 of the 100 in the stash');
   assert.equal(meta.s.scrap, 50 + 70);
-  // The hospital: one bed, 5 scrap, back after 3 s
+  // The hospital: one bed, back after 3 s; the guided chain's first treatment is free
   const t = meta.treat(0);
   assert.equal(t.ok, true);
-  assert.equal(meta.s.scrap, 115);
+  assert.equal(t.free, true);
+  assert.equal(meta.s.scrap, 120);
   assert.equal(meta.bedsUsed(), 1);
   assert.equal(meta.hospitalTick(Date.now() / 1000 + 4).length, 1);
   assert.equal(meta.s.troops.inf, 5);
   assert.ok(meta.tutDone('hospital'));
   assert.equal(meta.s.tut, 'pool');
+});
+
+test('the tutorial treatment is free once: a first expedition lost with no scrap can still be treated', () => {
+  store.clear();
+  const meta = new M.MetaProfile('Tester_free').load();
+  const plan = meta.plan('camp1', meta.defaultPick());
+  meta.finish({ won: false, scrap: 0, shard: 0, offer: meta.offerFor('camp1'), plan, wounded: { inf: 3 } });
+  assert.equal(meta.s.scrap, 0);
+  assert.equal(meta.s.tut, 'hospital');
+  assert.equal(meta.canTreat(), true, 'the hospital step can be done with 0 scrap');
+  const t = meta.treat(0);
+  assert.equal(t.ok, true);
+  assert.equal(t.n, 3);
+  assert.equal(meta.s.scrap, 0);
+  // the next one is paid for
+  meta.s.wounded.push({ type: 'inf', tier: 1, n: 1, left: 2 });
+  assert.equal(meta.treatFree(), false);
+  assert.equal(meta.canTreat(), false);
+  assert.equal(meta.treat(0).why, '5 scrap short');
+});
+
+test('treatment is parallel: every batch starts at once, beds count the patients', () => {
+  store.clear();
+  const meta = new M.MetaProfile('Tester_beds').load();
+  meta.s.tut = 'done';
+  meta.s.scrap = 500;
+  meta.s.wounded = [
+    { type: 'inf', tier: 1, n: 3, left: 2 },
+    { type: 'arc', tier: 1, n: 3, left: 2 },
+    { type: 'cav', tier: 1, n: 2, left: 2 },
+  ];
+  assert.equal(meta.treatAll().n, 8);
+  assert.equal(meta.bedsUsed(), 8);
+  const now = Date.now() / 1000;
+  assert.ok(meta.s.treating.every((b) => b.t0 <= now + 0.01), 'nobody waits for a bed');
+  assert.equal(meta.hospitalTick(now + 10).length, 3);
+});
+
+test('heroes alone cannot take a camp far too strong for them; harder camps need troops', () => {
+  store.clear();
+  const meta = new M.MetaProfile('Tester_heroes').load();
+  meta.join('vela');
+  meta.s.camps = { camp1: { wins: 1, back: 0 }, camp2: { wins: 1, back: 0 }, camp3: { wins: 1, back: 0 }, camp4: { wins: 1, back: 0 } };
+  const alone = meta.plan('lair_tusker', { heroes: { inf: 'rook', arc: 'vela' }, troops: { inf: 0, arc: 0, cav: 0 } });
+  assert.equal(alone.odds.id, 'lose');
+  assert.match(alone.why, /needs at least 4 troops/);
+  // camps 1-3 stay open to heroes alone unless far too strong, so a squad can always ride out
+  assert.equal(meta.plan('camp1', { heroes: { inf: 'rook' }, troops: {} }).why, null);
+  assert.equal(meta.plan('camp2', { heroes: { inf: 'rook' }, troops: {} }).why, null);
+  assert.equal(meta.plan('camp3', { heroes: { inf: 'rook', arc: 'vela' }, troops: {} }).why, null);
+  assert.equal(meta.plan('camp3', { heroes: { inf: 'rook' }, troops: {} }).why, 'Far too strong for heroes alone: take troops along');
+  assert.equal(C.CAMP_RULES.minTroops(3), 0);
+  assert.equal(C.CAMP_RULES.minTroops(9), 12);
+});
+
+test('an expedition left mid-way (a reload) is settled as a give-up on the next load', () => {
+  store.clear();
+  const meta = new M.MetaProfile('Tester_away').load();
+  meta.s.troops = { inf: 5, arc: 5, cav: 4 };
+  meta.s.camps = { camp1: { wins: 1, back: 1 } };
+  meta.s.wounded = [{ type: 'arc', tier: 1, n: 2, left: 1 }];
+  meta.s.runs = 2;
+  const pick = meta.defaultPick(),
+    plan = meta.plan('camp2', pick),
+    offer = meta.offerFor('camp2');
+  assert.equal(plan.why, null);
+  meta.setAway(offer, plan);
+  // the tab closes; the next load
+  const again = new M.MetaProfile('Tester_away').load();
+  assert.equal(again.s.away, undefined);
+  assert.ok(again.abandoned && again.abandoned.won === false);
+  assert.equal(again.s.runs, 3);
+  const sent = plan.count,
+    hurt = Math.round(sent * C.WOUNDS.defeat);
+  assert.equal(again.abandoned.bank.woundedN, hurt);
+  assert.equal(again.s.troops.inf + again.s.troops.arc + again.s.troops.cav, 5 + 5 + 4 - hurt);
+  assert.deepEqual(again.abandoned.bank.lostTroops, [{ type: 'arc', n: 2 }], 'deadlines advance');
+  assert.equal(again.campState('camp1').state, 'ready', 'camp timers advance');
+  assert.equal(again.campState('camp2').state, 'ready', 'the camp still stands');
+  // settled once: a further load changes nothing
+  const third = new M.MetaProfile('Tester_away').load();
+  assert.equal(third.abandoned, null);
+  assert.equal(third.s.runs, 3);
+  // a finished expedition clears the record
+  third.setAway(third.offerFor('camp2'), third.plan('camp2', third.defaultPick()));
+  third.finish({ won: false, scrap: 0, shard: 0, offer: third.offerFor('camp2'), plan: third.plan('camp2', third.defaultPick()), wounded: {} });
+  assert.equal(new M.MetaProfile('Tester_away').load().abandoned, null);
+});
+
+test('camps of one tier have their own names', () => {
+  const names = C.CAMPS.map((c) => M.campName(c));
+  assert.equal(new Set(names).size, names.length);
+  assert.equal(M.campName(C.CAMPS[0]), 'Meadow raiders of Fox Hollow');
+  assert.equal(M.campName(C.CAMPS[1]), 'Meadow raiders of the Old Mill');
 });
 
 test('wounded are lost when two expeditions end untreated; camps come back after two', () => {
