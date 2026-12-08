@@ -44,6 +44,11 @@ var MOB_SOUNDS = {
   death_boss: 'roar',
   collapse: 'slam',
 };
+var TROOP_NAMES = {
+  inf: { one: 'Infantry', many: 'Infantry' },
+  arc: { one: 'Archer', many: 'Archers' },
+  cav: { one: 'Cavalry rider', many: 'Cavalry' },
+};
 class Game {
   constructor({ engine: engine, seasons: seasons, input: input, sfx: sfx, meta: meta, studio: studio }) {
     Object.assign(this, {
@@ -73,6 +78,9 @@ class Game {
     this.panels = new Panels(this);
     this.run = null;
     this.offer = null;
+    // the camp picked on the map (an id of CAMPS)
+    this.camp = null;
+    this.marchHold = false;
     this.uses = [];
     this.useT = 0;
     this.useOn = null;
@@ -88,6 +96,7 @@ class Game {
       },
     });
     this._wire();
+    this._wireStats();
     const settings = meta.s.settings;
     input.sens = settings.sens;
     this.player.fovBase = settings.fov;
@@ -336,9 +345,11 @@ class Game {
     };
     player.cb.shieldBreak = () => sfx.play('shield_break');
     player.cb.die = () => {
-      sfx.play(this.squad.canRevive() && this.run && this.run.revives > 0 ? 'mate_down' : 'lose');
-      if (this.squad.canRevive() && this.run && this.run.revives > 0) {
-        hud.banner('You are down', 'Your squad is coming');
+      const stand = this.run && this.run.supports && this.run.supports.stand,
+        saved = stand && stand.left > 0;
+      sfx.play(saved ? 'mate_down' : 'lose');
+      if (saved) {
+        hud.banner('You are down', 'The Infantry are coming for you');
       }
     };
     player.cb.step = (inWater, sprinting) =>
@@ -413,6 +424,28 @@ class Game {
       );
     };
     arsenal.cb.hit = () => {};
+  }
+  // Counts for the result card (accuracy, head and weak-spot hits), taken around the feedback callbacks.
+  _wireStats() {
+    const { mobs, arsenal, player } = this,
+      hurt = mobs.cb.hurt,
+      shot = arsenal.cb.shot;
+    mobs.cb.hurt = (mob, dealt, zone, killed, crit, hit) => {
+      const run = this.run;
+      if (run && hit && hit.owner === player && !hit.dot) {
+        if (zone === 'head') run.headHits++;
+        if (zone === 'weak') run.weakHits++;
+      }
+      hurt(mob, dealt, zone, killed, crit, hit);
+    };
+    arsenal.cb.shot = (weapon, count, hits, kills, quiet, heavy) => {
+      const run = this.run;
+      if (run && !quiet) {
+        run.shots += count || 0;
+        run.hits += Math.min(count || 0, hits || 0);
+      }
+      shot(weapon, count, hits, kills, quiet, heavy);
+    };
   }
   blastActors(x, y, z, radius, dmg, source, burn = 0) {
     for (const actor of this.mobs.actors) {
@@ -491,6 +524,10 @@ class Game {
   }
   _key(ev) {
     const panels = this.panels;
+    if (panels.open && panels.key(ev)) {
+      ev.preventDefault();
+      return;
+    }
     if (panels.open === 'perk' && ['Digit1', 'Digit2', 'Digit3'].includes(ev.code)) {
       const index = +ev.code.slice(5) - 1,
         pick = panels.arg.picks[index];
@@ -530,7 +567,7 @@ class Game {
       el = document.createElement('div');
       el.id = 'f-load';
       el.style.cssText =
-        'position:fixed;inset:0;z-index:90;display:grid;place-items:center;background:#343c6d;color:#fffbe8;font:900 30px Geologica,sans-serif;transition:opacity .4s;text-align:center';
+        'position:fixed;inset:0;z-index:90;display:grid;place-items:center;background:#1a120b;color:#fffbe8;font:900 30px Geologica,sans-serif;transition:opacity .4s;text-align:center';
       document.body.appendChild(el);
     }
     if (text) {
@@ -542,6 +579,7 @@ class Game {
       el.style.pointerEvents = 'none';
     }
   }
+  // The first trip to the outpost keeps the plain title card; every expedition travels behind the march overlay.
   _travel(title, subtitle, build) {
     this.mode = 'loading';
     this._loadSub = subtitle;
@@ -556,8 +594,56 @@ class Game {
       setTimeout(finish, 60);
     }
   }
-  toOutpost(first = false) {
-    this._travel(first ? 'Chainers Expedition' : 'Rolling home\u2026', first ? 'The outpost, beyond the City gate' : '', () => {
+  // The march: "On the way" while the land is built, "Coming home" on the way back. It lasts at least the leg
+  // (6 s or more) unless Space skips it once the level stands; a bot (scripted test) does not wait unless
+  // `marchHold` is set.
+  _march(status, march, build, done) {
+    this.mode = 'loading';
+    this.input.unlock();
+    const started = performance.now(),
+      wait = this.input.bot && !this.marchHold ? 0 : march.leg * 1000;
+    let built = false,
+      over = false;
+    const finish = () => {
+      if (over) return;
+      over = true;
+      clearInterval(timer);
+      window.removeEventListener('keydown', onKey, true);
+      this.panels.march(null);
+      this._marching = null;
+      done();
+    };
+    const tick = () => {
+      const t = (performance.now() - started) / 1000;
+      this.panels.march({ ...march, status: status, t: t, built: built });
+      if (built && t * 1000 >= wait) finish();
+    };
+    // The skip keys belong to the march alone: swallowed before the game's own listeners (the result card would
+    // take the same Enter/Esc as "home" and close at once; Space would make the player jump in the mission).
+    const onKey = (ev) => {
+      if (ev.code !== 'Space' && ev.code !== 'Enter' && ev.code !== 'Escape') return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      if (built && !ev.repeat) finish();
+    };
+    window.addEventListener('keydown', onKey, true);
+    const timer = setInterval(tick, 100);
+    this._marching = { skip: () => built && finish() };
+    tick();
+    const doBuild = () => {
+      build();
+      built = true;
+      tick();
+    };
+    if (this.input.bot) doBuild();
+    else setTimeout(doBuild, 350);
+  }
+  // Test hook: skip the march once the level is built.
+  skipMarch() {
+    if (this._marching) this._marching.skip();
+  }
+  toOutpost(first = false, after = null) {
+    const build = () => {
       const {
         meta: meta,
         level: level,
@@ -577,6 +663,7 @@ class Game {
       this._keepers(null);
       this.run = null;
       this.offer = null;
+      this.camp = null;
       seasons.set('autumn', true);
       const unlocked = {};
       for (const unlock of OUTPOST_UNLOCKS) {
@@ -594,15 +681,20 @@ class Game {
       player.place(level.spawn.x, level.spawn.z, level.spawn.yaw);
       this._equip();
       arsenal.free = true;
-      const tent = level.stations.tent;
-      squad.deploy(meta.party(), {
-        x: tent.at.x,
-        z: tent.at.z,
-        yaw: tent.yaw,
-      });
+      // The heroes picked for the next squad wait at the hero hall.
+      const hall = level.stations.heroes,
+        pick = meta.defaultPick();
+      squad.deploy(
+        meta.heroIds(pick).map((id) => meta.mateFor(id)),
+        {
+          x: hall.at.x,
+          z: hall.at.z,
+          yaw: hall.yaw,
+        },
+      );
       squad.mates.forEach((mate, i) => {
         mate.caged = true;
-        mate.place(tent.at.x + (i - 1) * 1.4 + 0.6, tent.at.z + 1.2 + (i % 2) * 0.8, tent.yaw + 0 + (i - 1) * 25);
+        mate.place(hall.at.x + (i - 1) * 1.4 + 0.6, hall.at.z + 1.2 + (i % 2) * 0.8, hall.yaw + 0 + (i - 1) * 25);
       });
       this._outpostUses();
       this._keepers(unlocked);
@@ -612,9 +704,22 @@ class Game {
       sfx.music(sfx.files.has('music_outpost') ? 'music_outpost' : 'music_home');
       sfx.ambience('amb_autumn');
       this.mode = 'outpost';
-      if (first && meta.isNew) {
-        this.hud.banner('The outpost', 'Take a job at the board');
+    };
+    if (after) {
+      // back from an expedition: the march has built the outpost already
+      build();
+      after();
+      return;
+    }
+    this._travel(first ? 'Chainers Expedition' : 'Rolling home…', first ? 'The outpost, beyond the City gate' : '', () => {
+      build();
+      if (first && this.meta.isNew) {
+        this.hud.banner('The outpost', 'Pick a camp at the map table');
+      } else if (first && this.meta.migrated) {
+        this.hud.banner('The outpost has changed', 'Rook leads now: pick a camp at the map table');
       }
+      this._payouts();
+      this._tutBanner();
     });
   }
   _keepers(unlocked) {
@@ -630,7 +735,9 @@ class Game {
         gunsmith: [5352247, -1.5, 0.6, 20, 'tool_hammer'],
         supply: [10235665, 1.4, 0.5, -25, null],
         forge: [2610409, -1.7, 0.4, 30, null],
-        board: [8068693, 1.9, 0.9, -30, null],
+        map: [8068693, 1.9, 0.9, -30, null],
+        muster: [7719023, 1.6, 0.6, -20, 'tool_sword'],
+        hospital: [3381201, 1.5, 0.4, -15, null],
       };
     for (const what of Object.keys(specs)) {
       if (!unlocked[what] || !stations[what]) continue;
@@ -698,13 +805,6 @@ class Game {
     const { level: level, meta: meta } = this,
       stations = level.stations;
     this.uses = [];
-    const panelFor = {
-      board: 'board',
-      gunsmith: 'gunsmith',
-      supply: 'supply',
-      tent: 'tent',
-      forge: 'forge',
-    };
     for (const what of Object.keys(stations)) {
       const station = stations[what],
         unlock = OUTPOST_UNLOCKS.find((entry) => entry.what === what);
@@ -721,10 +821,11 @@ class Game {
             : `${station.label}: opens after ${unlock.at - meta.s.runs} more ${unlock.at - meta.s.runs === 1 ? 'expedition' : 'expeditions'}`,
         fn: () => {
           this.sfx.play('open');
-          this.panels.show(panelFor[what]);
+          this.panels.show(what);
         },
       });
     }
+    // The wagon leaves from the squad screen; walking up to it opens the map.
     const wagon = level.wagon;
     this.uses.push({
       x: wagon.at.x,
@@ -735,7 +836,8 @@ class Game {
       hold: 0,
       fn: () => {
         this.sfx.play('open');
-        this.panels.show('wagon');
+        if (this.camp) this.panels.show('squad', this.camp);
+        else this.panels.show('map');
       },
     });
   }
@@ -772,14 +874,67 @@ class Game {
       node.solid.surf = 'wood';
     }
   }
+  // Choose the target (a camp id). Kept under its old name for the test hooks: pickOffer() with no id or an unknown
+  // one takes the next ready camp.
   pickOffer(id) {
-    this.offer = this.meta.offer(id);
-    if (this.offer) {
-      this.hud.banner(JOBS[this.offer.type].name, 'Board the wagon outside the gate');
-    }
+    const meta = this.meta,
+      camp = (id && meta.campState(id).state === 'ready' && id) || (meta.nextCamp() && meta.nextCamp().id);
+    this.camp = camp || null;
+    this.offer = camp ? meta.offerFor(camp) : null;
+    return this.camp;
   }
   goalText() {
-    return this.mode !== 'outpost' ? '' : this.offer ? 'Board the wagon outside the gate' : 'Take a job at the expedition board';
+    if (this.mode !== 'outpost') return '';
+    const tut = this._tutStep();
+    if (tut) return tut.goal;
+    return 'Pick a camp at the map table';
+  }
+  // The guided chain after the first expedition: treat the wounded, then put the Relics into the pool.
+  _tutStep() {
+    const meta = this.meta,
+      tut = meta.s.tut;
+    if (tut === 'hospital') {
+      if (!meta.s.wounded.length) {
+        meta.tutDone('hospital');
+        meta.save();
+        return this._tutStep();
+      }
+      return {
+        station: 'hospital',
+        goal: 'Treat your wounded troops at the field hospital',
+        banner: ['Some of ours came back hurt', 'The field hospital saves them if they get there in time'],
+      };
+    }
+    if (tut === 'pool') {
+      // No Relics yet (the first expedition was lost): the way to the pool goes through the map table.
+      if (meta.s.res.err <= 0) {
+        return {
+          station: 'map',
+          goal: 'Win Relics at a camp, then put them into the Reward Pool',
+          banner: ['No Relics yet', 'Clear a camp: its Relics go into the Reward Pool'],
+        };
+      }
+      return {
+        station: 'pool',
+        goal: 'Put your Relics into the Reward Pool',
+        banner: ['The camp left Relics behind', 'Put them into the Reward Pool for a share of the payout'],
+      };
+    }
+    return null;
+  }
+  _tutBanner() {
+    const step = this._tutStep();
+    if (step && this._tutSaid !== step.station) {
+      this._tutSaid = step.station;
+      this.hud.banner(step.banner[0], step.banner[1]);
+    }
+  }
+  // Payouts of the pool that finished while you were away meet you at the gate.
+  _payouts() {
+    const paid = this.meta.poolSettle();
+    if (paid.length && !this.panels.open) {
+      this.panels.show('payout');
+    }
   }
   afterMeta() {
     if (this.mode === 'outpost') {
@@ -796,49 +951,71 @@ class Game {
       this.player.shield = this.player.stats.shield;
     }
   }
-  depart() {
-    const offer = this.offer;
-    if (!offer) {
+  // Attack: the squad sheet's plan goes out. Without a plan (a test hook) the camp's default squad goes.
+  depart(plan = null) {
+    const meta = this.meta;
+    if (!this.camp && !this.pickOffer()) return;
+    if (!plan) plan = meta.plan(this.camp, meta.defaultPick());
+    if (plan.why) {
+      this.hud.toast(plan.why, 'warn');
       return;
     }
+    const offer = (this.offer = meta.offerFor(this.camp)),
+      zone = ZONES[offer.zone],
+      info = meta.campInfo(this.camp);
+    meta.save();
+    this.sfx.play('whoosh');
+    this._march(
+      'out',
+      { info: info, plan: plan, leg: plan.leg, job: JOBS[offer.type], zone: zone, n: meta.s.runs + 1 },
+      () => this._buildMission(offer, plan),
+      () => {
+        this.mode = 'mission';
+        this.input.lock();
+        this.run.say(this.run.def.verb, `${info.name} · Level ${info.level} · ${zone.name}`);
+      },
+    );
+  }
+  _buildMission(offer, plan) {
+    const {
+      meta: meta,
+      level: level,
+      player: player,
+      arsenal: arsenal,
+      squad: squad,
+      mobs: mobs,
+      shots: shots,
+      seasons: seasons,
+      sfx: sfx,
+    } = this;
     const zone = ZONES[offer.zone];
-    this._travel(`${zone.name}`, JOBS[offer.type].verb, () => {
-      const {
-        meta: meta,
-        level: level,
-        player: player,
-        arsenal: arsenal,
-        squad: squad,
-        mobs: mobs,
-        shots: shots,
-        seasons: seasons,
-        sfx: sfx,
-      } = this;
-      mobs.clear();
-      shots.clear();
-      squad.clear();
-      this._keepers(null);
-      this.hud.tgtMob = null;
-      seasons.set(zone.look, true);
-      level.buildMission(offer);
-      this.run = new Run(this, offer);
-      player.stats = meta.stats();
-      player.reset();
-      player.place(level.spawn.x, level.spawn.z, level.spawn.yaw);
-      this._equip();
-      arsenal.free = false;
-      squad.deploy(meta.party(), level.spawn);
-      this.uses = this.run.use;
-      this.run.start();
-      sfx.music(zone.music);
-      sfx.ambience(zone.amb);
-      this.mode = 'mission';
-      this.input.lock();
-    });
+    mobs.clear();
+    shots.clear();
+    squad.clear();
+    this._keepers(null);
+    this.hud.tgtMob = null;
+    seasons.set(zone.look, true);
+    level.buildMission(offer);
+    this.run = new Run(this, offer, plan);
+    player.stats = meta.stats();
+    player.reset();
+    player.place(level.spawn.x, level.spawn.z, level.spawn.yaw);
+    this._equip();
+    arsenal.free = false;
+    squad.deploy(
+      plan.heroes.map((id) => meta.mateFor(id)),
+      level.spawn,
+    );
+    this.uses = this.run.use;
+    this.run.start();
+    sfx.music(zone.music);
+    sfx.ambience(zone.amb);
+    // the HUD runs while the march card covers it; the world waits (mode 'loading')
   }
   endRun(won) {
     const run = this.run,
       arsenal = this.arsenal,
+      plan = run.plan,
       result = {
         won: won,
         scrap: run.scrap,
@@ -847,44 +1024,70 @@ class Game {
         time: run.time,
         level: run.level,
         offer: run.offer,
+        plan: plan,
         medkits: arsenal.medkits,
         nades: arsenal.nades,
-        squadSize: this.meta.party().length,
+        wounded: run.over.wounded.byType,
+        haul: run.haul.carried,
+        squadSize: plan ? plan.heroes.length : 0,
+        stats: {
+          shots: run.shots,
+          hits: run.hits,
+          headHits: run.headHits,
+          weakHits: run.weakHits,
+          headKills: run.headKills,
+          dmg: Math.round(run.dmgDone),
+          bestCombo: run.bestCombo,
+          volleyKills: run.volleyKills,
+          standsUsed: run.supports ? run.supports.stand.total - run.supports.stand.left : 0,
+          standsTotal: run.supports ? run.supports.stand.total : 0,
+          perks: { ...run.perks },
+          step: run.steps[Math.min(run.step, run.steps.length - 1)],
+          gaveUp: !!run.gaveUp,
+        },
+        causes: run.causes(),
+        forecast: run.wounded.forecast,
+        info: run.info,
       };
     result.bank = this.meta.finish(result);
+    this.lastResult = result;
+    // a perk choice still on screen has nothing left to choose for
+    if (this.panels.open === 'perk') this.panels.close(false);
+    this.choosing = false;
     this.sfx.play(won ? 'win' : 'lose');
     this.sfx.music(null);
-    if (won) {
-      this.fx.burst('confetti', this.player.pos.x, this.player.pos.y + 2, this.player.pos.z, 40, 1.4, {
-        radius: 2,
-      });
-    }
-    this.fx.later(won ? 0.6 : 1.2, () => this.panels.show('result', result));
+    // Coming home: the march overlay with the outcome line, the outpost built behind it, then the result card.
+    this.fx.later(won ? 1.2 : 1.6, () => {
+      this._march(
+        'back',
+        { info: run.info, plan: plan, leg: Math.min(plan ? plan.leg : 6, 6), job: run.def, zone: run.zone, n: this.meta.s.runs, result: result },
+        () => {
+          this.toOutpost(false, () => {});
+          // the outpost stands behind the overlay, but stays shut (no pause sheet, no payout card) until it lifts
+          this.mode = 'loading';
+        },
+        () => {
+          this.mode = 'outpost';
+          this.panels.show('result', result);
+        },
+      );
+    });
   }
   marks() {
     const list = this._marks || (this._marks = []);
     list.length = 0;
     if (this.mode === 'outpost') {
       const stations = this.level.stations,
-        wagon = this.level.wagon;
-      if (this.offer) {
+        tut = this._tutStep(),
+        station = stations && stations[tut ? tut.station : 'map'];
+      if (station) {
         list.push({
           kind: 'goal',
-          x: wagon.at.x,
-          z: wagon.at.z,
-          y: 2.4,
-          label: 'Wagon',
+          x: station.x,
+          z: station.z,
+          y: 3.4,
+          label: station.label,
         });
-      } else {
-        if (stations) {
-          list.push({
-            kind: 'goal',
-            x: stations.board.x,
-            z: stations.board.z,
-            y: 3.4,
-            label: 'Board',
-          });
-        }
       }
       return list;
     }
@@ -895,7 +1098,8 @@ class Game {
       list.push(mark);
     }
     for (const use of this.run.use) {
-      if (use.mark) {
+      // a use that is gone for good (a hero bled out) leaves no marker
+      if (use.mark && !(use.can && use.can() === 'x')) {
         list.push(use.mark);
       }
     }
@@ -987,7 +1191,7 @@ class Game {
       text = '';
     if (this.mode === 'outpost') {
       if (seen.tip_move) {
-        if (!seen.tip_fire && this.meta.s.runs === 0 && this.offer) {
+        if (!seen.tip_fire && this.meta.s.runs === 0 && this.camp) {
           text = 'The range is through the east gap: left mouse fires, right mouse aims';
         }
       } else {
@@ -1042,7 +1246,7 @@ class Game {
       }
     }
     const step = paused ? 0 : dt * this.slow,
-      showCard = inWorld && !this.panels.open && !input.live;
+      showCard = inWorld && !this.panels.open && !input.live && !this._marching;
     if (showCard !== this._card) {
       this._card = showCard;
       this.panels.lockCard(showCard, !this._played);
@@ -1068,8 +1272,11 @@ class Game {
         hud.toast(order === 'hold' ? 'Squad: hold here' : 'Squad: follow me');
         sfx.play('click');
       }
-      if ((input.pressed('ping') || input.pressed('mid')) && squad.count) {
-        this._ping();
+      // The ping key calls the Archers' volley on the aimed spot; without one it marks a beast for the heroes.
+      if (input.pressed('ping') || input.pressed('mid')) {
+        if (!(this.run && this.run.callVolley()) && squad.count) {
+          this._ping();
+        }
       }
       sfx.listener(player.pos.x, player.pos.z, player.yaw);
       this._lookT = (this._lookT || 0) - step;
@@ -1082,8 +1289,36 @@ class Game {
       }
       this._tips();
     }
+    if (this.mode === 'outpost') this._outpostTick(dt);
     hud.frame(dt);
     input.endFrame();
+  }
+  // Once a second at the outpost: treated troops come back to the ranks, finished pool rounds pay out.
+  _outpostTick(dt) {
+    if ((this._tickT = (this._tickT || 0) - dt) > 0) return;
+    this._tickT = 1;
+    const back = this.meta.hospitalTick();
+    for (const batch of back) {
+      this.hud.toast(`${batch.n} ${batch.n === 1 ? TROOP_NAMES[batch.type].one : TROOP_NAMES[batch.type].many} back in the ranks`, 'good');
+      this.sfx.play('revive', { vol: 0.6 });
+    }
+    if (back.length) this.meta.save();
+    const before = this.meta.s.pool.paid.length;
+    if (this.meta.poolSettle().length > before) {
+      this.meta.save();
+      if (!this.panels.open) this.panels.show('payout');
+    }
+    if (this.panels.open === 'hospital' || this.panels.open === 'pool') this.panels.render();
+  }
+  // After the result card: the station notes, the guided chain, a waiting payout.
+  afterResult() {
+    const result = this.lastResult;
+    this.lastResult = null;
+    if (result && result.bank) {
+      for (const unlock of result.bank.unlocks || []) this.hud.toast(unlock.say, 'good');
+    }
+    this._tutBanner();
+    this._payouts();
   }
   _actors() {
     const list = this._act || (this._act = []);

@@ -1,7 +1,8 @@
-import { hashStr, mulberry32, pick } from '../core/util.js';
+import { hashStr, mulberry32, pick, clamp } from '../core/util.js';
 import {
   PLAYER,
   SAVE_PREFIX,
+  OLD_SAVE_PREFIX,
   FRESH_SAVE,
   OUTPOST_UNLOCKS,
   ZONES,
@@ -11,11 +12,29 @@ import {
   WEAPON_UPGRADE,
   FORGE_UPGRADES,
   SUPPLIES,
-  SQUAD_ROLES,
-  RECRUIT_NAMES,
-  SQUAD_RULES,
   FAIL_KEEP,
-  SOLO_BONUS,
+  CAMPS,
+  CAMP_RULES,
+  CAMP_TIERS,
+  campPower,
+  ODDS,
+  WOUNDS,
+  RARITY,
+  HERO_CLASSES,
+  HEROES,
+  HERO_ORDER,
+  HERO_RULES,
+  TROOPS,
+  TROOP_ORDER,
+  tierK,
+  MUSTER,
+  SUPPORTS,
+  HOSPITAL,
+  POOL,
+  SQUAD_ROLES,
+  MOBS,
+  NAME_ADJECTIVES,
+  NAME_NOUNS,
 } from './config.js';
 function makeBaseStats() {
   return {
@@ -60,54 +79,107 @@ var storage =
         length: 0,
       };
 var canAfford = (wallet, cost) => Object.keys(cost || {}).every((res) => (wallet[res] || 0) >= cost[res]);
+var nowSecs = () => Date.now() / 1000;
+
+// ---- City's formulas, as plain functions (tested headless in tools/tests/meta-loop.test.mjs) ----
+
+var campDef = (id) => CAMPS.find((camp) => camp.id === id) || null;
+var campTier = (camp) => clamp(Math.ceil(Math.min(camp.lvl, 8) / 2), 1, 4);
+var campName = (camp) => (camp.kind === 'lair' ? lairName(camp) : CAMP_TIERS[campTier(camp) - 1]);
+var lairName = (camp) => ({ lair_tusker: 'The Tusker', lair_snapper: 'The Snapper', lair_golem: 'The Shard Golem' })[camp.id] || 'The lair';
+// City's odds: easy from 1.5 x, win from 1 x, risky from 0.75 x, else lose.
+var oddsOf = (squadPower, enemyPower) => {
+  const ratio = squadPower / Math.max(1, enemyPower);
+  return ODDS.find((odds) => ratio >= odds.at) || ODDS[ODDS.length - 1];
+};
+// City's share of troops wounded (C:4323). `won` is the outcome; the forecast assumes a win when the odds say so.
+var lossShare = (squadPower, enemyPower, won) =>
+  won ? clamp(0.3 * Math.pow(enemyPower / Math.max(1, squadPower), 1.6), WOUNDS.min, WOUNDS.max) : WOUNDS.defeat;
+// A hero's skill level: 1 + stars (City raises it with Gold).
+var skillLevel = (rec) => Math.min(HERO_RULES.maxSkill, 1 + ((rec && rec.stars) || 0));
+// City's hero stats (aJ / heroStats): k = rarity x (1 + 0.1 (level - 1)) x (1 + 0.08 stars).
+var heroK = (id, rec) => RARITY[HEROES[id].rarity].k * (1 + 0.1 * ((rec.lvl || 1) - 1)) * (1 + 0.08 * (rec.stars || 0));
+var heroStats = (id, rec) => {
+  const k = heroK(id, rec),
+    [hp, atk, def] = HEROES[id].base;
+  return { hp: Math.round(hp * k), atk: Math.round(atk * k * 10) / 10, def: Math.round(def * k * 10) / 10 };
+};
+// City: power = round(health x 0.2 + attack x 3 + defense x 2) + 3 per skill level beyond the first.
+var heroPower = (id, rec) => {
+  const st = heroStats(id, rec);
+  return Math.round(st.hp * 0.2 + st.atk * 3 + st.def * 2) + 3 * (skillLevel(rec) - 1);
+};
+// City: a hero adds 0.05 x (1 + stars) plus the expedition skill's share to the power of the troops of its class.
+var heroLead = (id, rec) => HERO_RULES.lead * (1 + (rec.stars || 0)) + (HEROES[id].skill.troop || 0) * skillLevel(rec);
+var unitPower = (type, tier) => TROOPS[type].power * tierK(tier);
+
 class MetaProfile {
   constructor(user) {
     this.user = user;
     this.key = SAVE_PREFIX + user;
+    this.oldKey = OLD_SAVE_PREFIX + user;
     this.s = null;
     this.isNew = false;
+    this.migrated = false;
+    this.wiped = false;
   }
+  // Every profile in this browser, the converted ones and those still in the old format.
   static listUsers() {
     const users = [];
     for (let i = 0; i < storage.length; i++) {
       const storeKey = storage.key(i);
-      if (storeKey && storeKey.startsWith(SAVE_PREFIX)) {
-        users.push(storeKey.slice(SAVE_PREFIX.length));
+      for (const prefix of [SAVE_PREFIX, OLD_SAVE_PREFIX]) {
+        if (storeKey && storeKey.startsWith(prefix)) {
+          const name = storeKey.slice(prefix.length);
+          if (!users.includes(name)) users.push(name);
+        }
       }
     }
     return users;
   }
   load() {
-    let data = null;
-    try {
-      data = JSON.parse(storage.getItem(this.key));
-    } catch {
-      data = null;
+    const read = (key) => {
+      try {
+        return JSON.parse(storage.getItem(key));
+      } catch {
+        return null;
+      }
+    };
+    let data = read(this.key);
+    if (!data || data.v !== 2) {
+      const old = read(this.oldKey);
+      if (old && old.v === 1) {
+        data = this.migrate(old);
+        this.migrated = true;
+      } else {
+        data = this._fresh();
+        this.isNew = true;
+      }
     }
-    if (!data || data.v !== 1) {
-      data = this._fresh();
-      this.isNew = true;
-    }
-    this.s = data;
-    if (!data.offers || !data.offers.length) {
-      this.rollOffers();
-    }
+    this.s = this._defaults(data);
+    this.poolSettle();
+    this.hospitalTick();
+    if (this.migrated) this.save();
     return this;
   }
   save() {
+    if (this.wiped) return;
     try {
       storage.setItem(this.key, JSON.stringify(this.s));
     } catch {}
   }
+  // Erases both formats; nothing is written again before the reload (the unload save used to bring it back).
   wipe() {
+    this.wiped = true;
     try {
       storage.removeItem(this.key);
+      storage.removeItem(this.oldKey);
     } catch {}
   }
   _fresh() {
     const seed = hashStr(this.user) || 1;
     return {
-      v: 1,
+      v: 2,
       seed: seed,
       scrap: FRESH_SAVE.scrap,
       shard: FRESH_SAVE.shard,
@@ -119,19 +191,29 @@ class MetaProfile {
       forge: {},
       medkits: 1,
       nades: 1,
-      squad: [],
-      party: [],
-      slots: 1,
-      recruits: [],
+      // City's field names for the shared part (study 8.5): heroes, troops, wounded, res, pool
+      heroes: { rook: { lvl: 1, stars: 0 } },
+      frags: {},
+      troops: { ...FRESH_SAVE.troops },
+      muster: 1,
+      wounded: [],
+      treating: [],
+      res: { err: 0, xp: 0 },
+      pool: { round: null, mine: 0, hist: [], earned: 0, paid: [] },
+      camps: {},
+      pick: { inf: 'rook', arc: null, cav: null },
       runs: 0,
       wins: 0,
+      // City's scripted first camp win (10 Vela fragments, a first wounded) has happened; a v2 flag, so converted
+      // v1 profiles with old wins still get it
+      firstCamp: false,
       kills: 0,
       best: {},
       bosses: {},
       zoneWins: {},
-      offers: [],
-      offerN: 0,
       seen: {},
+      // the guided chain after the first expedition: due -> hospital -> pool -> done
+      tut: 'due',
       look: (seed * 2654435761) >>> 0,
       settings: {
         sfx: true,
@@ -141,6 +223,43 @@ class MetaProfile {
         post: true,
       },
     };
+  }
+  // An old (v1) profile: guns, tunings, forge, supplies, currencies, lands and settings carry over. Hired recruits
+  // and job offers do not: Rook leads, with the five Infantry every new profile gets. The guided chain runs after
+  // the next expedition.
+  migrate(old) {
+    const s = this._fresh();
+    for (const key of ['scrap', 'shard', 'medkits', 'nades', 'runs', 'wins', 'kills', 'look']) {
+      if (typeof old[key] === 'number') s[key] = old[key];
+    }
+    for (const key of ['weapons', 'tunes', 'forge', 'best', 'bosses', 'zoneWins', 'seen']) {
+      if (old[key] && typeof old[key] === 'object') s[key] = { ...old[key] };
+    }
+    if (Array.isArray(old.loadout)) s.loadout = old.loadout.slice(0, 3);
+    if (old.settings) s.settings = { ...s.settings, ...old.settings };
+    if (old.seed) s.seed = old.seed;
+    s.weapons.revolver = Math.max(1, s.weapons.revolver || 0);
+    s.loadout[0] = 'revolver';
+    // the board's unlock note is gone; the new stations announce themselves
+    delete s.seen.board;
+    delete s.seen.tent;
+    s.from = 1;
+    return s;
+  }
+  // Missing fields get their defaults (a save from an older build of v2 stays playable).
+  _defaults(data) {
+    const fresh = this._fresh();
+    // a v2 save from before the flag: a native v2 win already had the script
+    if (data.firstCamp === undefined) data.firstCamp = !data.from && data.wins > 0;
+    for (const key in fresh) {
+      if (data[key] === undefined) data[key] = fresh[key];
+    }
+    data.res = { ...fresh.res, ...data.res };
+    data.pool = { ...fresh.pool, ...data.pool };
+    data.troops = { inf: 0, arc: 0, cav: 0, ...data.troops };
+    data.settings = { ...fresh.settings, ...data.settings };
+    if (!data.heroes.rook) data.heroes.rook = { lvl: 1, stars: 0 };
+    return data;
   }
   unlocked(what) {
     return OUTPOST_UNLOCKS.some((unlock) => unlock.what === what && this.s.runs >= unlock.at);
@@ -154,12 +273,13 @@ class MetaProfile {
         }
       : null;
   }
+  // Stations reached and not yet announced (the first three are there from the start and need no note).
   fresh() {
     const newly = OUTPOST_UNLOCKS.filter((unlock) => this.s.runs >= unlock.at && !this.s.seen[unlock.what]);
     for (const unlock of newly) {
       this.s.seen[unlock.what] = 1;
     }
-    return newly.filter((unlock) => unlock.what !== 'board');
+    return newly.filter((unlock) => unlock.at > 0);
   }
   zoneOpen(zoneId) {
     const req = ZONES[zoneId].unlock;
@@ -167,50 +287,453 @@ class MetaProfile {
   }
   zoneWhy(zoneId) {
     const req = ZONES[zoneId].unlock;
-    return !req || this.zoneOpen(zoneId) ? null : `Bring down ${ZONES[req.zone].name}\u2019s monster first`;
+    return !req || this.zoneOpen(zoneId) ? null : `Bring down ${lairName(CAMPS.find((camp) => camp.kind === 'lair' && camp.zone === req.zone))} first`;
   }
-  rollOffers() {
-    const save = this.s,
-      rng = mulberry32((save.seed + save.offerN * 7919) >>> 0);
-    save.offerN++;
-    const openZones = ZONE_ORDER.filter((zoneId) => this.zoneOpen(zoneId)),
-      frontZone = openZones[openZones.length - 1],
-      types = ['hunt', 'purge', 'rescue'],
-      offers = [],
-      makeOffer = (zoneId, type, threat) => ({
-        id: 'o' + save.offerN + '_' + offers.length,
-        zone: zoneId,
-        type: type,
-        threat: threat,
-        seed: Math.floor(rng() * 1e9) + 1,
-        reward: Math.round(THREAT.reward[threat] * (0.9 + rng() * 0.25) * ZONES[zoneId].tier),
-        shard: THREAT.shard[threat] + (type === 'boss' ? ZONES[zoneId].tier + 1 : 0),
-      }),
-      threat = Math.min(3, 1 + Math.floor((save.zoneWins[frontZone] || 0) / 2));
-    if (save.runs === 0) {
-      offers.push(makeOffer('woods', 'hunt', 1));
-      save.offers = offers;
-      return offers;
-    }
-    let typeA = types[Math.floor(rng() * 3)],
-      typeB = types[Math.floor(rng() * 3)];
-    if (typeB === typeA) {
-      typeB = types[(types.indexOf(typeA) + 1) % 3];
-    }
-    offers.push(makeOffer(openZones.length > 1 && rng() < 0.4 ? openZones[openZones.length - 2] : frontZone, typeA, threat));
-    const veteran = save.wins >= 4;
-    offers.push(makeOffer(frontZone, typeB, Math.min(5, threat + 1 + (veteran && rng() < 0.3 ? 1 : 0))));
-    if ((save.zoneWins[frontZone] || 0) >= 2 && !save.bosses[frontZone]) {
-      offers.push(makeOffer(frontZone, 'boss', Math.min(5, threat + 1)));
-    } else {
-      offers.push(makeOffer(pick(openZones, rng), types[Math.floor(rng() * 3)], Math.min(5, threat + (veteran ? 2 : 1))));
-    }
-    save.offers = offers;
-    return offers;
+
+  // ---- Camps ----
+  campRec(id) {
+    return this.s.camps[id] || (this.s.camps[id] = { wins: 0, back: 0 });
   }
-  offer(id) {
-    return this.s.offers.find((offer) => offer.id === id) || null;
+  // ready | empty | locked, with the reason in City's words.
+  campState(id) {
+    const camp = campDef(id),
+      rec = this.campRec(id);
+    if (!camp) return { state: 'locked', why: 'Unknown camp' };
+    if (!this.zoneOpen(camp.zone)) return { state: 'locked', why: this.zoneWhy(camp.zone) };
+    if (camp.after && !this.campRec(camp.after).wins) {
+      return { state: 'locked', why: `Clear camp ${campDef(camp.after).lvl} first` };
+    }
+    if (rec.back > 0) {
+      return {
+        state: 'empty',
+        back: rec.back,
+        why: `The camp is empty. They are back in ${rec.back} ${rec.back === 1 ? 'expedition' : 'expeditions'}`,
+      };
+    }
+    return { state: 'ready', why: null };
   }
+  // The first ready camp in level order (the tutorial arrow, and the test hook pickOffer()).
+  nextCamp() {
+    const ready = CAMPS.filter((camp) => this.campState(camp.id).state === 'ready');
+    return ready.find((camp) => !this.campRec(camp.id).wins) || ready[0] || null;
+  }
+  // The camp as the mission generator wants it: zone, job type, threat and a seed (new every expedition).
+  offerFor(id) {
+    const camp = campDef(id);
+    if (!camp) return null;
+    const index = CAMPS.indexOf(camp),
+      rng = mulberry32((this.s.seed ^ (index * 7919 + this.s.runs * 977 + 13)) >>> 0),
+      tier = ZONES[camp.zone].tier;
+    return {
+      id: camp.id,
+      camp: camp.id,
+      zone: camp.zone,
+      type: camp.type,
+      threat: camp.threat,
+      seed: Math.floor(rng() * 1e9) + 1,
+      shard: THREAT.shard[camp.threat] + (camp.type === 'boss' ? tier + 1 : 0),
+    };
+  }
+  // What the camp is: name, tier, power, rewards in three honest kinds and the pack you will meet.
+  campInfo(id) {
+    const camp = campDef(id),
+      zone = ZONES[camp.zone],
+      frag = camp.kind === 'lair' ? CAMP_RULES.frag.lair : camp.type === 'rescue' ? CAMP_RULES.frag.rescue : CAMP_RULES.frag.camp,
+      pack = this.campPack(camp);
+    return {
+      camp: camp,
+      id: camp.id,
+      name: campName(camp),
+      level: camp.lvl,
+      tier: campTier(camp),
+      zone: zone.name,
+      power: campPower(camp.lvl),
+      relics: CAMP_RULES.relics(camp.lvl),
+      xp: CAMP_RULES.xp(camp.lvl),
+      stash: Math.round(CAMP_RULES.stash(camp.lvl) * (camp.kind === 'lair' ? 1.5 : 1)),
+      frag: { chance: frag[0], n: frag[1] },
+      shards: this.offerFor(id).shard,
+      pack: pack,
+      // City's camp icon: the alpha if there is one, else the brute; here the costliest beast of the pack
+      icon: 'fmob_' + pack.filter((entry) => entry.kind !== 'nest').sort((a, b) => (MOBS_COST[b.kind] || 0) - (MOBS_COST[a.kind] || 0))[0].kind,
+    };
+  }
+  // The beasts you will meet, as the mission builds them: the job's own target first, then the land's table spent
+  // on the guard budget of the goal and two side sites (Run._guards), by weight.
+  campPack(camp) {
+    const zone = ZONES[camp.zone],
+      threat = camp.threat,
+      pack = [];
+    if (camp.type === 'boss') pack.push({ kind: zone.boss, n: 1 });
+    if (camp.type === 'hunt') pack.push({ kind: zone.elite, n: 1, leader: true });
+    if (camp.type === 'purge') pack.push({ kind: 'nest', n: 3 });
+    const budget = THREAT.guard[threat] * (camp.type === 'purge' ? 3 * 1.15 : 1.15 + 1.4),
+      total = zone.mobs.reduce((sum, [kind, weight]) => sum + weight, 0);
+    for (const [kind, weight] of zone.mobs) {
+      const n = Math.round((budget * weight) / total / (MOBS_COST[kind] || 4));
+      if (n > 0) pack.push({ kind: kind, n: n });
+    }
+    if (threat >= 3 && camp.type !== 'hunt') pack.push({ kind: zone.elite, n: 1 });
+    return pack;
+  }
+
+  // ---- Heroes ----
+  owned(id) {
+    return !!this.s.heroes[id];
+  }
+  hero(id) {
+    return this.s.heroes[id] || null;
+  }
+  heroInfo(id) {
+    const rec = this.s.heroes[id] || { lvl: 1, stars: 0 },
+      def = HEROES[id],
+      rarity = RARITY[def.rarity],
+      have = this.s.frags[id] || 0;
+    return {
+      id: id,
+      def: def,
+      owned: !!this.s.heroes[id],
+      lvl: rec.lvl,
+      stars: rec.stars,
+      skill: skillLevel(rec),
+      power: heroPower(id, rec),
+      stats: heroStats(id, rec),
+      lead: heroLead(id, rec),
+      rarity: rarity,
+      frags: have,
+      needFrags: this.s.heroes[id] ? HERO_RULES.starFrags[rec.stars] || null : rarity.frags,
+      levelCost: rec.lvl < HERO_RULES.maxLevel ? HERO_RULES.levelCost(rec.lvl) : null,
+    };
+  }
+  levelHero(id) {
+    const rec = this.s.heroes[id];
+    if (!rec) return { ok: false, why: 'Not with you yet' };
+    if (rec.lvl >= HERO_RULES.maxLevel) return { ok: false, why: 'At the top level' };
+    const cost = HERO_RULES.levelCost(rec.lvl);
+    if (this.s.res.xp < cost) return { ok: false, why: `${cost - this.s.res.xp} Hero XP short` };
+    this.s.res.xp -= cost;
+    rec.lvl++;
+    return { ok: true };
+  }
+  starHero(id) {
+    const rec = this.s.heroes[id];
+    if (!rec) return { ok: false, why: 'Not with you yet' };
+    const need = HERO_RULES.starFrags[rec.stars];
+    if (!need) return { ok: false, why: 'Five stars already' };
+    if ((this.s.frags[id] || 0) < need) return { ok: false, why: `${need - (this.s.frags[id] || 0)} fragments short` };
+    this.s.frags[id] -= need;
+    rec.stars++;
+    return { ok: true };
+  }
+  // Fragments of a hero; enough of them bring the hero to your side (City asks for a tap; here they come at once).
+  addFrags(id, n) {
+    this.s.frags[id] = (this.s.frags[id] || 0) + n;
+    if (!this.s.heroes[id] && this.s.frags[id] >= RARITY[HEROES[id].rarity].frags) {
+      this.s.frags[id] -= RARITY[HEROES[id].rarity].frags;
+      this.s.heroes[id] = { lvl: 1, stars: 0 };
+      if (!this.s.pick[HEROES[id].cls]) this.s.pick[HEROES[id].cls] = id;
+      return true;
+    }
+    return false;
+  }
+  join(id) {
+    if (this.s.heroes[id]) return false;
+    this.s.heroes[id] = { lvl: 1, stars: 0 };
+    if (!this.s.pick[HEROES[id].cls]) this.s.pick[HEROES[id].cls] = id;
+    return true;
+  }
+  // A hero as a squad mate: role from the class, look from the seed (City draws heroes as "epic" Chainers), the
+  // power factor on health and damage, and the gun at your level of it (or one level per four hero levels).
+  mateFor(id) {
+    const rec = this.s.heroes[id],
+      def = HEROES[id],
+      role = HERO_CLASSES[def.cls].role,
+      weapon = SQUAD_ROLES[role].weapon,
+      own = this.s.weapons[weapon] || 0;
+    return {
+      id: id,
+      hero: true,
+      name: def.name,
+      cls: def.cls,
+      role: role,
+      look: def.look,
+      rarity: 'epic',
+      lvl: rec.lvl,
+      k: heroK(id, rec),
+      skill: skillLevel(rec),
+      gunLvl: own || clamp(1 + Math.floor((rec.lvl - 1) / 4), 1, WEAPON_UPGRADE.max),
+      tune: own ? this.s.tunes[weapon] || null : null,
+    };
+  }
+
+  // ---- Troops and the muster post ----
+  tier() {
+    return clamp(this.s.muster, 1, MUSTER.max);
+  }
+  keep() {
+    return MUSTER.keep(this.s.muster);
+  }
+  woundedOf(type) {
+    return this.s.wounded.filter((group) => group.type === type).reduce((sum, group) => sum + group.n, 0) +
+      this.s.treating.filter((batch) => batch.type === type).reduce((sum, batch) => sum + batch.n, 0);
+  }
+  recruitCost(type, n) {
+    return { scrap: Math.round(TROOPS[type].cost * n * (1 + 0.5 * (this.tier() - 1))) };
+  }
+  // How many of a type can still be recruited (the post keeps 10 + 10 x level, wounded included).
+  room(type) {
+    return Math.max(0, this.keep() - this.s.troops[type] - this.woundedOf(type));
+  }
+  recruit(type, n) {
+    if (!TROOPS[type]) return { ok: false };
+    const room = this.room(type);
+    if (room <= 0) return { ok: false, why: 'The muster post is full: raise it' };
+    n = Math.min(n, room);
+    const cost = this.recruitCost(type, n);
+    if (!canAfford(this.s, cost)) return { ok: false, why: `${cost.scrap - (this.s.scrap | 0)} scrap short` };
+    this._pay(cost);
+    this.s.troops[type] += n;
+    return { ok: true, n: n };
+  }
+  musterCost() {
+    return this.s.muster < MUSTER.max ? MUSTER.cost[this.s.muster] : null;
+  }
+  upgradeMuster() {
+    const cost = this.musterCost();
+    if (!cost) return { ok: false, why: 'At the top level' };
+    if (!canAfford(this.s, cost)) return { ok: false, why: 'Not enough scrap or shards' };
+    this._pay(cost);
+    this.s.muster++;
+    return { ok: true };
+  }
+
+  // ---- Squad formation (City's squadPlan) ----
+  // The default squad for a camp: the heroes you last took (else the strongest of each class), then troops filled to
+  // the cap in City's order, Infantry, Archers, Cavalry.
+  defaultPick() {
+    const heroes = {};
+    for (const cls of Object.keys(HERO_CLASSES)) {
+      const last = this.s.pick[cls];
+      if (last && this.owned(last) && HEROES[last].cls === cls) {
+        heroes[cls] = last;
+      } else {
+        const best = HERO_ORDER.filter((id) => this.owned(id) && HEROES[id].cls === cls).sort(
+          (a, b) => heroPower(b, this.s.heroes[b]) - heroPower(a, this.s.heroes[a]),
+        )[0];
+        heroes[cls] = best || null;
+      }
+    }
+    const pickNow = { heroes: heroes, troops: { inf: 0, arc: 0, cav: 0 } };
+    let room = this.cap(pickNow);
+    for (const type of TROOP_ORDER) {
+      pickNow.troops[type] = Math.min(this.s.troops[type], room);
+      room -= pickNow.troops[type];
+    }
+    return pickNow;
+  }
+  bestPick() {
+    const saved = this.s.pick;
+    this.s.pick = { inf: null, arc: null, cav: null };
+    const best = this.defaultPick();
+    this.s.pick = saved;
+    return best;
+  }
+  heroIds(pickNow) {
+    return Object.keys(HERO_CLASSES)
+      .map((cls) => pickNow.heroes[cls])
+      .filter((id) => id && this.owned(id));
+  }
+  // City's cap with the muster post in place of the City and the Scout Lodge.
+  cap(pickNow) {
+    const levels = this.heroIds(pickNow).reduce((sum, id) => sum + this.s.heroes[id].lvl, 0);
+    return MUSTER.capBase + MUSTER.capPerLevel * this.s.muster + levels;
+  }
+  plan(campId, pickNow) {
+    const s = this.s,
+      camp = campDef(campId),
+      tier = this.tier(),
+      heroes = this.heroIds(pickNow),
+      troops = {};
+    let count = 0;
+    for (const type of TROOP_ORDER) {
+      troops[type] = clamp(Math.floor(pickNow.troops[type] || 0), 0, s.troops[type]);
+      count += troops[type];
+    }
+    const cap = this.cap(pickNow),
+      bonus = { inf: 0, arc: 0, cav: 0 };
+    let power = 0;
+    for (const id of heroes) {
+      power += heroPower(id, s.heroes[id]);
+      bonus[HEROES[id].cls] += heroLead(id, s.heroes[id]);
+    }
+    for (const type of TROOP_ORDER) {
+      power += troops[type] * unitPower(type, tier) * (1 + bonus[type]);
+    }
+    power = Math.round(power);
+    const enemy = campPower(camp.lvl),
+      odds = oddsOf(power, enemy),
+      // the forecast reads the odds: a squad that should win is shown City's win share, else the defeat share
+      loss = lossShare(power, enemy, power >= enemy),
+      skillOf = (key) =>
+        heroes.reduce((sum, id) => sum + (HEROES[id].skill[key] ? HEROES[id].skill[key] * skillLevel(s.heroes[id]) : 0), 0),
+      allCav = count > 0 && troops.cav === count,
+      march = Math.min(0.5, skillOf('march')),
+      haulK = 1 + skillOf('haul'),
+      haulCap = Math.round(
+        (TROOP_ORDER.reduce((sum, type) => sum + troops[type] * TROOPS[type].carry * tierK(tier), 0) +
+          SUPPORTS.heroCarry * heroes.length) *
+          haulK,
+      ),
+      leg = Math.max(CAMP_RULES.legMin, Math.round(CAMP_RULES.leg(camp.lvl) * (allCav ? 0.5 : 1) * (1 - march))),
+      state = this.campState(campId);
+    // City's order of reasons (C:6001-6015); the squad-out and mobs-at-the-gate reasons have no case here.
+    let why = null;
+    const classes = heroes.map((id) => HEROES[id].cls);
+    if (new Set(classes).size !== classes.length) why = 'One hero of each class in a squad';
+    else if (state.state !== 'ready') why = state.why;
+    else if (count > cap) why = `This squad takes up to ${cap} troops. Higher hero levels and a bigger muster post raise it`;
+    else if (!heroes.length && !count) why = 'Choose who goes';
+    return {
+      camp: campId,
+      heroes: heroes,
+      troops: troops,
+      count: count,
+      cap: cap,
+      tier: tier,
+      power: power,
+      enemy: enemy,
+      odds: odds,
+      loss: loss,
+      // City's caption number: round(all troops x loss)
+      about: Math.round(count * loss),
+      stands: Math.floor(troops.inf / SUPPORTS.per),
+      volleys: Math.floor(troops.arc / SUPPORTS.per),
+      haulCap: haulCap,
+      allCav: allCav,
+      leg: leg,
+      // hold-out factor: an all-rider squad holds 40 % shorter, Brann 6 % per skill level
+      holdK: (allCav ? SUPPORTS.cavHold : 1) * (1 - march),
+      standK: 1 + skillOf('stand'),
+      volleyK: (1 + skillOf('volley')) * tierK(tier),
+      why: why,
+    };
+  }
+  savePick(pickNow) {
+    this.s.pick = { ...pickNow.heroes };
+  }
+
+  // ---- Field hospital ----
+  bedsUsed() {
+    return this.s.treating.reduce((sum, batch) => sum + batch.n, 0);
+  }
+  // Treat up to n of a wounded group: capped by free beds and by scrap. Returns the batch.
+  treat(index, n = Infinity) {
+    const group = this.s.wounded[index];
+    if (!group) return { ok: false };
+    const free = HOSPITAL.beds - this.bedsUsed(),
+      each = HOSPITAL.cost(group.tier),
+      afford = Math.floor((this.s.scrap | 0) / each),
+      take = Math.min(group.n, n, free, afford);
+    if (free <= 0) return { ok: false, why: 'No free beds' };
+    if (take <= 0) return { ok: false, why: `${each - (this.s.scrap | 0)} scrap short` };
+    this._pay({ scrap: take * each });
+    group.n -= take;
+    if (group.n <= 0) this.s.wounded.splice(index, 1);
+    const start = Math.max(nowSecs(), ...this.s.treating.map((batch) => batch.t1));
+    this.s.treating.push({ type: group.type, tier: group.tier, n: take, t0: start, t1: start + Math.ceil(take * HOSPITAL.secs(group.tier)) });
+    return { ok: true, n: take };
+  }
+  // "Treat N, most urgent first": the groups with the fewest expeditions left go first.
+  treatAll() {
+    let total = 0,
+      last = null;
+    for (;;) {
+      const order = this.s.wounded.map((group, i) => [group, i]).sort((a, b) => a[0].left - b[0].left);
+      if (!order.length) break;
+      const result = this.treat(order[0][1]);
+      if (!result.ok) {
+        last = result;
+        break;
+      }
+      total += result.n;
+    }
+    return total ? { ok: true, n: total } : last || { ok: false, why: 'Nobody is wounded' };
+  }
+  // Batches that are done go back to the ranks. Returns them (for the toast).
+  hospitalTick(now = nowSecs()) {
+    const done = this.s.treating.filter((batch) => batch.t1 <= now);
+    if (!done.length) return [];
+    this.s.treating = this.s.treating.filter((batch) => batch.t1 > now);
+    for (const batch of done) {
+      this.s.troops[batch.type] += batch.n;
+    }
+    return done;
+  }
+
+  // ---- Reward Pool (City's pool, simulated players) ----
+  // The 24 simulated players of a round: City's floor(40 u^2) Relics each.
+  static poolOthers(round) {
+    const rng = mulberry32((round * 2654435761) >>> 0),
+      list = [];
+    for (let i = 0; i < POOL.players; i++) {
+      list.push({
+        name: `${pick(NAME_ADJECTIVES, rng)}${pick(NAME_NOUNS, rng)}_${1000 + Math.floor(rng() * 9000)}`,
+        n: Math.floor(POOL.most * Math.pow(rng(), 2)),
+      });
+    }
+    return list;
+  }
+  poolInfo(now = nowSecs()) {
+    const round = Math.floor(now / POOL.round),
+      progress = (now - round * POOL.round) / POOL.round,
+      grow = Math.pow(progress, 0.7),
+      others = MetaProfile.poolOthers(round).map((other) => ({ name: other.name, n: Math.floor(other.n * grow) })),
+      mine = this.s.pool.round === round ? this.s.pool.mine : 0,
+      total = others.reduce((sum, other) => sum + other.n, 0),
+      share = mine ? mine / (mine + total) : 0;
+    return {
+      round: round,
+      left: POOL.round * (1 - progress),
+      progress: progress,
+      mine: mine,
+      others: others,
+      total: total + mine,
+      share: share,
+      meth: POOL.pays * share * 1000,
+      held: this.s.res.err,
+    };
+  }
+  // A finished round pays by share. Payouts not yet shown wait in pool.paid for the payout card.
+  poolSettle(now = nowSecs()) {
+    const pool = this.s.pool,
+      round = Math.floor(now / POOL.round);
+    if (pool.round !== null && pool.round < round && pool.mine > 0) {
+      const total = MetaProfile.poolOthers(pool.round).reduce((sum, other) => sum + other.n, 0),
+        share = pool.mine / (pool.mine + total),
+        eth = POOL.pays * share,
+        entry = { round: pool.round, relics: pool.mine, share: share, eth: eth };
+      pool.hist.unshift(entry);
+      pool.hist.length = Math.min(pool.hist.length, POOL.keepHist);
+      pool.earned += eth;
+      pool.paid.push(entry);
+      pool.mine = 0;
+    }
+    if (pool.round !== round) {
+      pool.round = round;
+      pool.mine = 0;
+    }
+    return pool.paid;
+  }
+  contribute(now = nowSecs()) {
+    this.poolSettle(now);
+    const held = this.s.res.err;
+    if (held <= 0) return { ok: false, why: 'No Relics. Win them on expeditions' };
+    this.s.pool.mine += held;
+    this.s.res.err = 0;
+    return { ok: true, n: held };
+  }
+
+  // ---- Guns, forge and supplies (unchanged) ----
   owns(weaponId) {
     return (this.s.weapons[weaponId] || 0) > 0;
   }
@@ -255,23 +778,18 @@ class MetaProfile {
       };
     }
     const nextLevel = save.weapons[weaponId] + 1;
-    return nextLevel === WEAPON_UPGRADE.tuneAt && !tune
-      ? {
-          ok: false,
-          why: 'Choose a tuning',
-          needTune: true,
-        }
-      : canAfford(save, cost)
-        ? (this._pay(cost),
-          (save.weapons[weaponId] = nextLevel),
-          nextLevel === WEAPON_UPGRADE.tuneAt && (save.tunes[weaponId] = tune),
-          {
-            ok: true,
-          })
-        : {
-            ok: false,
-            why: 'Not enough scrap or shards',
-          };
+    if (nextLevel === WEAPON_UPGRADE.tuneAt && !tune) {
+      return { ok: false, why: 'Choose a tuning', needTune: true };
+    }
+    if (!canAfford(save, cost)) {
+      return { ok: false, why: 'Not enough scrap or shards' };
+    }
+    this._pay(cost);
+    save.weapons[weaponId] = nextLevel;
+    if (nextLevel === WEAPON_UPGRADE.tuneAt) {
+      save.tunes[weaponId] = tune;
+    }
+    return { ok: true };
   }
   equip(slot, weaponId) {
     const save = this.s;
@@ -300,21 +818,11 @@ class MetaProfile {
   }
   buyForge(forgeId) {
     const cost = this.forgeCost(forgeId);
-    return cost
-      ? canAfford(this.s, cost)
-        ? (this._pay(cost),
-          (this.s.forge[forgeId] = (this.s.forge[forgeId] || 0) + 1),
-          {
-            ok: true,
-          })
-        : {
-            ok: false,
-            why: 'Not enough scrap or shards',
-          }
-      : {
-          ok: false,
-          why: 'Finished',
-        };
+    if (!cost) return { ok: false, why: 'Finished' };
+    if (!canAfford(this.s, cost)) return { ok: false, why: 'Not enough scrap or shards' };
+    this._pay(cost);
+    this.s.forge[forgeId] = (this.s.forge[forgeId] || 0) + 1;
+    return { ok: true };
   }
   carry(supply) {
     return supply === 'medkit' ? PLAYER.medkit.carry + (this.s.forge.medkit || 0) : PLAYER.grenade.carry + (this.s.forge.nade || 0);
@@ -323,21 +831,11 @@ class MetaProfile {
     const save = this.s,
       field = supply === 'medkit' ? 'medkits' : 'nades',
       cost = SUPPLIES[supply].cost;
-    return save[field] >= this.carry(supply)
-      ? {
-          ok: false,
-          why: 'You cannot carry more',
-        }
-      : canAfford(save, cost)
-        ? (this._pay(cost),
-          save[field]++,
-          {
-            ok: true,
-          })
-        : {
-            ok: false,
-            why: 'Not enough scrap',
-          };
+    if (save[field] >= this.carry(supply)) return { ok: false, why: 'You cannot carry more' };
+    if (!canAfford(save, cost)) return { ok: false, why: 'Not enough scrap' };
+    this._pay(cost);
+    save[field]++;
+    return { ok: true };
   }
   stats() {
     const stats = makeBaseStats(),
@@ -351,152 +849,124 @@ class MetaProfile {
     stats.rerolls = forge.reroll || 0;
     return stats;
   }
-  recruits() {
-    const save = this.s;
-    if (!save.recruits.length) {
-      const rng = mulberry32((save.seed ^ (save.runs * 977 + 13)) >>> 0),
-        roles = Object.keys(SQUAD_ROLES),
-        usedNames = new Set(save.squad.map((mate) => mate.name));
-      for (let i = 0; i < 3; i++) {
-        let recruitName = pick(RECRUIT_NAMES, rng);
-        for (let tries = 0; tries < 20 && usedNames.has(recruitName); tries++) {
-          recruitName = pick(RECRUIT_NAMES, rng);
-        }
-        usedNames.add(recruitName);
-        save.recruits.push({
-          id: 'c' + save.runs + '_' + i + '_' + Math.floor(rng() * 1e6),
-          name: recruitName,
-          role: roles[(i + Math.floor(rng() * roles.length)) % roles.length],
-          look: Math.floor(rng() * 4294967295),
-          rarity: 'common',
-          lvl: 1,
-          xp: 0,
-        });
-      }
-    }
-    return save.recruits;
-  }
-  hireCost() {
-    const count = this.s.squad.length;
-    return count >= SQUAD_RULES.hire.length
-      ? null
-      : SQUAD_RULES.hire[count]
-        ? {
-            scrap: SQUAD_RULES.hire[count],
-          }
-        : {};
-  }
-  hire(recruitId) {
-    const save = this.s,
-      recruit = this.recruits().find((entry) => entry.id === recruitId),
-      cost = this.hireCost();
-    return !recruit || !cost
-      ? {
-          ok: false,
-          why: 'The tent is full',
-        }
-      : canAfford(save, cost)
-        ? (this._pay(cost),
-          save.squad.push(recruit),
-          (save.recruits = save.recruits.filter((entry) => entry.id !== recruitId)),
-          save.party.length < save.slots && save.party.push(recruit.id),
-          {
-            ok: true,
-            chainer: recruit,
-          })
-        : {
-            ok: false,
-            why: 'Not enough scrap',
-          };
-  }
-  slotCost() {
-    return this.s.slots >= SQUAD_RULES.max ? null : SQUAD_RULES.slotCost[this.s.slots + 1];
-  }
-  buySlot() {
-    const cost = this.slotCost();
-    return cost
-      ? canAfford(this.s, cost)
-        ? (this._pay(cost),
-          this.s.slots++,
-          {
-            ok: true,
-          })
-        : {
-            ok: false,
-            why: 'Not enough scrap or shards',
-          }
-      : {
-          ok: false,
-          why: 'Three is a full squad',
-        };
-  }
-  toggleParty(mateId) {
-    const save = this.s,
-      idx = save.party.indexOf(mateId);
-    if (idx >= 0) {
-      save.party.splice(idx, 1);
-    } else {
-      if (!save.squad.some((mate) => mate.id === mateId)) {
-        return {
-          ok: false,
-        };
-      }
-      if (save.party.length >= save.slots) {
-        save.party.shift();
-      }
-      save.party.push(mateId);
-    }
-    return {
-      ok: true,
-    };
-  }
-  party() {
-    return this.s.party.map((mateId) => this.s.squad.find((mate) => mate.id === mateId)).filter(Boolean);
-  }
-  finish(result) {
+
+  // ---- Settlement: the squad is home ----
+  // result: { won, scrap, shard, kills, time, level, offer, plan, medkits, nades, wounded: { inf, arc, cav }, haul }
+  finish(result, rng = Math.random) {
     const save = this.s,
       offer = result.offer,
-      solo = !result.squadSize,
-      keep = result.won ? 1 : FAIL_KEEP,
+      plan = result.plan,
+      camp = campDef(offer.camp || offer.id),
+      info = camp ? this.campInfo(camp.id) : null,
+      won = !!result.won,
+      keep = won ? 1 : FAIL_KEEP,
       loot = Math.round(result.scrap * keep),
-      pay = result.won ? Math.round(offer.reward * (solo ? SOLO_BONUS.scrap : 1)) : 0,
-      shards = result.won ? result.shard + offer.shard : 0;
-    save.scrap += loot + pay;
+      shards = won ? result.shard + offer.shard : 0,
+      bank = {
+        loot: loot,
+        lost: result.scrap - loot,
+        shards: shards,
+        haul: 0,
+        haulCap: plan ? plan.haulCap : 0,
+        stash: info ? info.stash : 0,
+        relics: 0,
+        xp: 0,
+        frags: [],
+        joined: [],
+        wounded: { inf: 0, arc: 0, cav: 0 },
+        woundedN: 0,
+        lostTroops: [],
+        firstWin: false,
+      };
+    save.scrap += loot;
     save.shard += shards;
     save.runs++;
     save.kills += result.kills || 0;
     save.medkits = Math.max(0, result.medkits ?? save.medkits);
     save.nades = Math.max(0, result.nades ?? save.nades);
-    if (result.won) {
+    // The deadline: groups already waiting lose one expedition; at none left they are lost.
+    for (const group of save.wounded) group.left--;
+    bank.lostTroops = save.wounded.filter((group) => group.left <= 0).map((group) => ({ type: group.type, n: group.n }));
+    save.wounded = save.wounded.filter((group) => group.left > 0);
+    // Cleared camps come back after two expeditions.
+    for (const id in save.camps) {
+      if (save.camps[id].back > 0) save.camps[id].back--;
+    }
+    if (won) {
+      const firstWin = !save.firstCamp;
+      bank.firstWin = firstWin;
+      save.firstCamp = true;
       save.wins++;
       save.zoneWins[offer.zone] = (save.zoneWins[offer.zone] || 0) + 1;
-      if (offer.type === 'boss') {
-        save.bosses[offer.zone] = 1;
-      }
-      if (!save.best[offer.zone] || offer.threat > save.best[offer.zone]) {
-        save.best[offer.zone] = offer.threat;
+      if (!save.best[offer.zone] || offer.threat > save.best[offer.zone]) save.best[offer.zone] = offer.threat;
+      if (info) {
+        bank.relics = info.relics;
+        bank.xp = info.xp;
+        bank.haul = Math.min(info.stash, Math.round(result.haul ?? bank.haulCap));
+        save.res.err += bank.relics;
+        save.res.xp += bank.xp;
+        save.scrap += bank.haul;
+        const rec = this.campRec(camp.id);
+        rec.wins++;
+        rec.back = CAMP_RULES.back;
+        if (camp.kind === 'lair') save.bosses[offer.zone] = 1;
+        // Fragments: City's first win is scripted (10 of Vela); later a roll by the camp's kind.
+        const give = (id, n, why) => {
+          if (!id) return;
+          const joined = this.addFrags(id, n);
+          bank.frags.push({ id: id, n: n, why: why, joined: joined, have: save.frags[id] || 0 });
+          if (joined) bank.joined.push(id);
+        };
+        if (firstWin && !this.owned('vela')) {
+          give('vela', RARITY.rare.frags, 'first');
+        } else if (rng() < info.frag.chance) {
+          const locked = HERO_ORDER.filter((id) => !this.owned(id) && id !== 'brann'),
+            pool = camp.kind === 'lair' && locked.length ? locked : HERO_ORDER.filter((id) => id !== 'brann' || this.owned(id));
+          give(pool[Math.floor(rng() * pool.length)], info.frag.n, camp.kind === 'lair' ? 'lair' : 'chance');
+        }
+        // City gives Brann with the Stable; here clearing camp 3 brings him.
+        if (camp.id === 'camp3' && this.join('brann')) bank.joined.push('brann');
       }
     }
-    for (const mate of this.party()) {
-      for (mate.xp += result.won ? 3 : 1; mate.xp >= mate.lvl * 3 && mate.lvl < 10; ) {
-        mate.xp -= mate.lvl * 3;
-        mate.lvl++;
+    // Wounded: from the fight (Run.wounded), never more than were sent; heroes are never wounded.
+    if (plan) {
+      for (const type of TROOP_ORDER) {
+        const n = clamp(Math.round((result.wounded && result.wounded[type]) || 0), 0, Math.min(plan.troops[type], save.troops[type]));
+        if (!n) continue;
+        bank.wounded[type] = n;
+        bank.woundedN += n;
+        save.troops[type] -= n;
+        // City merges a type and tier into one group and restarts its clock
+        const group = save.wounded.find((entry) => entry.type === type && entry.tier === plan.tier);
+        if (group) {
+          group.n += n;
+          group.left = HOSPITAL.keep;
+        } else {
+          save.wounded.push({ type: type, tier: plan.tier, n: n, left: HOSPITAL.keep });
+        }
       }
     }
-    save.recruits = [];
-    this.rollOffers();
+    // The guided chain after the first expedition: the hospital, then the pool.
+    if (save.tut === 'due') {
+      save.tut = save.wounded.length ? 'hospital' : 'pool';
+      bank.tutorial = save.tut;
+    }
+    bank.zoneOpened = (won && camp && camp.kind === 'lair' && ZONE_ORDER[ZONE_ORDER.indexOf(offer.zone) + 1]) || null;
+    bank.unlocks = this.fresh();
     this.save();
-    return {
-      loot: loot,
-      pay: pay,
-      shards: shards,
-      lost: result.scrap - loot,
-      lone: solo,
-      unlocks: this.fresh(),
-      zoneOpened: (result.won && offer.type === 'boss' && ZONE_ORDER[ZONE_ORDER.indexOf(offer.zone) + 1]) || null,
-    };
+    return bank;
+  }
+  // The tutorial moves on when its step is done (called by the panels after an action).
+  tutDone(step) {
+    if (this.s.tut === step) {
+      this.s.tut = step === 'hospital' ? 'pool' : 'done';
+      return true;
+    }
+    return false;
   }
 }
+// Beast costs for the pack preview.
+var MOBS_COST = Object.fromEntries(Object.entries(MOBS).map(([kind, def]) => [kind, def.cost || 4]));
 var stripZeroCosts = (cost) => {
   const out = {};
   for (const res in cost) {
@@ -506,4 +976,19 @@ var stripZeroCosts = (cost) => {
   }
   return out;
 };
-export { makeBaseStats, MetaProfile };
+export {
+  makeBaseStats,
+  MetaProfile,
+  campDef,
+  campTier,
+  campName,
+  lairName,
+  oddsOf,
+  lossShare,
+  heroStats,
+  heroPower,
+  heroLead,
+  heroK,
+  skillLevel,
+  unitPower,
+};

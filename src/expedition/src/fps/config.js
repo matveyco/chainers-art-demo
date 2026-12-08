@@ -1,4 +1,6 @@
-var SAVE_PREFIX = 'chainers_fps_v1_';
+// v2 is the expedition loop (heroes, troops, camps). v1 saves are converted on load (MetaProfile.migrate).
+var SAVE_PREFIX = 'chainers_fps_v2_';
+var OLD_SAVE_PREFIX = 'chainers_fps_v1_';
 var NAME_ADJECTIVES = ['Brave', 'Dusty', 'Lucky', 'Quick', 'Rusty', 'Sly', 'Bold', 'Merry', 'Grim', 'Wild', 'Swift', 'Salty'];
 var NAME_NOUNS = ['Ranger', 'Scout', 'Hunter', 'Drifter', 'Outrider', 'Tracker', 'Gunner', 'Warden', 'Nomad', 'Marshal'];
 var VIEW = {
@@ -1653,16 +1655,8 @@ var SUPPLIES = {
     },
   },
 };
+// The squad mates' roles: a hero's class picks one (HERO_CLASSES.role). `scout` also serves the freed prisoner.
 var SQUAD_ROLES = {
-  rifle: {
-    name: 'Rifleman',
-    weapon: 'nailer',
-    hp: 140,
-    text: 'Steady fire at mid range',
-    dmgK: 0.55,
-    range: 26,
-    keep: 9,
-  },
   scout: {
     name: 'Scout',
     weapon: 'revolver',
@@ -1692,43 +1686,20 @@ var SQUAD_ROLES = {
     range: 48,
     keep: 18,
   },
-  medic: {
-    name: 'Medic',
-    weapon: 'revolver',
-    hp: 120,
-    text: 'Patches you up when you are hurt',
-    dmgK: 0.5,
-    range: 18,
-    keep: 6,
-    heals: [22, 9],
-  },
 };
 var SQUAD_RULES = {
   max: 3,
-  hire: [0, 180, 420, 760],
-  slots: [1, 2, 3],
-  slotCost: [
-    null,
-    null,
-    {
-      scrap: 400,
-      shard: 2,
-    },
-    {
-      scrap: 900,
-      shard: 6,
-    },
-  ],
+  // seconds of holding E to get a downed hero up
   revive: 3.2,
   follow: 5.5,
   leash: 30,
 };
+// Names for the Chainer freed on a Rescue job (not a hero: comes along for that mission only).
 var RECRUIT_NAMES = [
   'Biscuit',
   'Juno',
   'Pickle',
   'Mako',
-  'Rook',
   'Tansy',
   'Bram',
   'Olli',
@@ -1745,11 +1716,263 @@ var RECRUIT_NAMES = [
   'Moss',
   'Ember',
 ];
+
+/*
+  THE EXPEDITION LOOP, mirrored from Chainers City (study: city-expedition-loop.md, option A "Mirror").
+  City's tables, ids and words: camps camp1..camp8 with City's power ladder and loot, the six heroes with their seeds
+  and power formula, troops inf / arc / cav with City's power and carry, the odds words, the loss formula and the
+  Reward Pool. What changes is the clock: City counts seconds, a session game counts expeditions.
+*/
+// City's tier names (C:4247): tier = ceil(level / 2).
+var CAMP_TIERS = ['Meadow raiders', 'The deep-woods pack', 'The marsh brood', 'The blight'];
+// City: power = round(60 x 1.48^(level - 1)) (C:4316). A lair takes the level one past the camp it follows.
+var campPower = (level) => Math.round(60 * Math.pow(1.48, level - 1));
+var CAMP_RULES = {
+  // a cleared camp is back after this many expeditions (City: 240 s)
+  back: 2,
+  // guaranteed on a win (City C:4317): Relics 3 + 2L, Hero XP 10 + 10L
+  relics: (level) => 3 + 2 * level,
+  xp: (level) => 10 + 10 * level,
+  // up to: the camp's stash of scrap, carried home on a win by the haul (City's goods, limited by carry). Sized to
+  // the old job pay (60-380 scrap by threat): the haul is the main scrap income besides pickups.
+  stash: (level) => 60 + 40 * level,
+  // chance: [probability, fragments]. A camp: one fragment of a random hero, 3 % (City). A Rescue frees a Chainer who
+  // brings three, 30 % of the time. A lair always gives five of a hero you do not have yet.
+  frag: { camp: [0.03, 1], rescue: [0.3, 3], lair: [1, 5] },
+  // one-way leg of the march in seconds before the cavalry and Brann (City: 12 + 1.6 per tile; here by level)
+  leg: (level) => Math.round(4 + 1.2 * level),
+  legMin: 6,
+};
+// The map table: eight camps, one of each level, and three boss lairs. `map` = position on the paper sheet in %.
+// `threat` maps the camp level onto the mission generator (zone + threat + seed), which stays as it was.
+var CAMPS = [
+  { id: 'camp1', kind: 'camp', lvl: 1, zone: 'woods', type: 'hunt', threat: 1, map: [21, 72] },
+  { id: 'camp2', kind: 'camp', lvl: 2, zone: 'woods', type: 'rescue', threat: 1, map: [29, 51] },
+  { id: 'camp3', kind: 'camp', lvl: 3, zone: 'woods', type: 'purge', threat: 2, map: [14, 37] },
+  { id: 'camp4', kind: 'camp', lvl: 4, zone: 'woods', type: 'hunt', threat: 2, map: [33, 31] },
+  { id: 'lair_tusker', kind: 'lair', lvl: 5, zone: 'woods', type: 'boss', threat: 3, map: [31, 12], after: 'camp4' },
+  { id: 'camp5', kind: 'camp', lvl: 5, zone: 'marsh', type: 'rescue', threat: 2, map: [51, 66] },
+  { id: 'camp6', kind: 'camp', lvl: 6, zone: 'marsh', type: 'hunt', threat: 3, map: [62, 40] },
+  { id: 'lair_snapper', kind: 'lair', lvl: 7, zone: 'marsh', type: 'boss', threat: 4, map: [54, 16], after: 'camp6' },
+  { id: 'camp7', kind: 'camp', lvl: 7, zone: 'shard', type: 'purge', threat: 3, map: [80, 68] },
+  { id: 'camp8', kind: 'camp', lvl: 8, zone: 'shard', type: 'rescue', threat: 4, map: [90, 42] },
+  { id: 'lair_golem', kind: 'lair', lvl: 9, zone: 'shard', type: 'boss', threat: 5, map: [84, 16], after: 'camp8' },
+];
+// The outpost on the map sheet and the lands' bands (left edge in %).
+var MAP_OUTPOST = [9, 87];
+var MAP_LANDS = { woods: [0, 42], marsh: [42, 70], shard: [70, 100] };
+// City's odds (C:4322) and its two wordings: the squad sheet's and the short tags of the list.
+var ODDS = [
+  { id: 'easy', at: 1.5, say: 'Looks easy', tag: 'Easy', color: '#6c7b25' },
+  { id: 'win', at: 1, say: 'You should win', tag: 'Fair', color: '#f2a93b' },
+  { id: 'risky', at: 0.75, say: 'Just short: add troops or raise a hero', tag: 'Risky', color: '#c8321c' },
+  { id: 'lose', at: 0, say: 'Far too strong', tag: 'Deadly', color: '#0e0905' },
+];
+// City's loss rule (C:4323): win ? clamp(0.3 x (camp / squad)^1.6, 0.03, 0.4) : 0.6. Events in the fight move the
+// share inside the same limits: each stand used, a hero going down, a hero left down, a beast at the beacon. A fight
+// with none of them (clean play) ends at the floor.
+var WOUNDS = {
+  min: 0.03,
+  max: 0.4,
+  defeat: 0.6,
+  stand: 0.07,
+  heroDown: 0.02,
+  leftDown: 0.06,
+  breach: 0.015,
+  // a downed hero bleeds out in this many seconds, then stays down until the wagon
+  bleed: 30,
+  // metres from the beacon that count as a beast reaching it
+  breachR: 5,
+};
+
+var RARITY = {
+  rare: { name: 'Rare', k: 1, frags: 10, color: '#4d5a8c' },
+  epic: { name: 'Epic', k: 1.25, frags: 20, color: '#7b3fa0' },
+  legend: { name: 'Legendary', k: 1.55, frags: 40, color: '#c97a14' },
+};
+// The class decides the slot, the troops a hero leads and the squad-mate role in first person.
+var HERO_CLASSES = {
+  inf: { name: 'Infantry', role: 'breach', icon: 'troop_infantry' },
+  arc: { name: 'Archer', role: 'sharp', icon: 'troop_ranged' },
+  cav: { name: 'Cavalry', role: 'scout', icon: 'troop_cavalry' },
+};
+// City's six heroes (C:4087-4178): the seeds give the same Chainer as in City. `base` is health / attack / defense
+// before the rarity factor, so Tor at level 1 reads 238 / 11.3 / 10 and power 102, as in City.
+var HEROES = {
+  rook: {
+    name: 'Rook',
+    cls: 'inf',
+    rarity: 'rare',
+    look: 2202,
+    base: [170, 8, 6],
+    line: 'Guide, builder, and the first one at the gate.',
+    skill: { name: 'Shield wall', troop: 0.08, stand: 0.1, text: 'Each stand gets you up with 10% more health per skill level' },
+    joins: 'With you from the start',
+  },
+  vela: {
+    name: 'Vela',
+    cls: 'arc',
+    rarity: 'rare',
+    look: 48813,
+    base: [115, 12, 3],
+    line: 'Never misses. Says so herself.',
+    skill: { name: 'Volley', troop: 0.08, volley: 0.08, text: 'The called volley hits 8% harder per skill level' },
+    joins: 'The first camp you clear brings her 10 fragments',
+  },
+  brann: {
+    name: 'Brann',
+    cls: 'cav',
+    rarity: 'rare',
+    look: 91247,
+    base: [145, 10, 5],
+    line: 'Came with the horses. Stayed for the stew.',
+    skill: { name: 'Forced march', troop: 0, march: 0.06, text: 'The march and the hold-out are 6% shorter per skill level' },
+    joins: 'Joins when you clear camp 3',
+    // comes with a camp, not with fragments
+    camp: 'camp3',
+  },
+  tor: {
+    name: 'Tor',
+    cls: 'inf',
+    rarity: 'epic',
+    look: 13370,
+    base: [190, 9, 8],
+    line: 'A wall with a beard.',
+    skill: { name: 'Hold the line', troop: 0.1, stand: 0.12, text: 'Each stand gets you up with 12% more health per skill level' },
+    joins: '20 fragments',
+  },
+  ilsa: {
+    name: 'Ilsa',
+    cls: 'arc',
+    rarity: 'epic',
+    look: 27461,
+    base: [125, 14, 4],
+    line: 'Counts arrows. Counts everything.',
+    skill: { name: 'Piercing shot', troop: 0.1, volley: 0.1, text: 'The called volley hits 10% harder per skill level' },
+    joins: '20 fragments',
+  },
+  nyx: {
+    name: 'Nyx',
+    cls: 'cav',
+    rarity: 'legend',
+    look: 66001,
+    base: [165, 13, 7],
+    line: 'Nobody has seen her horse stand still.',
+    skill: { name: 'Spoils of war', troop: 0, haul: 0.08, text: 'The squad carries 8% more home per skill level' },
+    joins: '40 fragments',
+  },
+};
+var HERO_ORDER = ['rook', 'vela', 'brann', 'tor', 'ilsa', 'nyx'];
+var HERO_RULES = {
+  maxLevel: 30,
+  // City (C:5441): a level costs round(18 x level^1.35) Hero XP
+  levelCost: (level) => Math.round(18 * Math.pow(level, 1.35)),
+  // fragments for stars 1..5 (City C:4072-4076)
+  starFrags: [10, 20, 30, 50, 80],
+  // a hero's skill level is 1 + stars here (City buys skill levels with Gold, which Expedition does not have)
+  maxSkill: 5,
+  // City: the bonus of a hero to troops of the same class is 0.05 x (1 + stars) + the skill's troop share
+  lead: 0.05,
+};
+
+// City's troops (C:4026-4066). Recruited for scrap at the muster post; the tier is the muster post's level.
+var TROOPS = {
+  inf: {
+    name: 'Infantry',
+    icon: 'troop_infantry',
+    power: 10,
+    carry: 6,
+    cost: 8,
+    line: 'Tough. They stand in front.',
+    fp: 'Every 5 are one stand: when you fall, they carry you back up.',
+  },
+  arc: {
+    name: 'Archers',
+    icon: 'troop_ranged',
+    power: 11,
+    carry: 4,
+    cost: 12,
+    line: 'Hit hard from behind the others.',
+    fp: 'Every 5 are one volley: press Z on a spot and arrows rain on it.',
+  },
+  cav: {
+    name: 'Cavalry',
+    icon: 'troop_cavalry',
+    power: 14,
+    carry: 12,
+    cost: 18,
+    line: 'A squad of only riders marches twice as fast. They carry the most.',
+    fp: '12 scrap each comes home with them. An all-rider squad shortens the hold-out.',
+  },
+};
+var TROOP_ORDER = ['inf', 'arc', 'cav'];
+// City: 1 + 0.4 x (tier - 1) on health, attack and power; here also on what a support does.
+var tierK = (tier) => 1 + 0.4 * (tier - 1);
+var MUSTER = {
+  max: 5,
+  // upgrade from level n to n + 1
+  cost: [null, { scrap: 220, shard: 1 }, { scrap: 420, shard: 2 }, { scrap: 700, shard: 4 }, { scrap: 1100, shard: 6 }],
+  // City: a building keeps 10 + 10 x level troops
+  keep: (level) => 10 + 10 * level,
+  batch: [1, 5, 10],
+  // City's cap: 6 + 2 x City level + 4 x Lodge level + hero levels; here 6 + 4 x muster level + hero levels
+  capBase: 6,
+  capPerLevel: 4,
+};
+// What the troops mean in first person (study 8.3): every 5 Infantry are a stand, every 5 Archers a volley; Cavalry
+// and heroes carry the camp's stash home (City's carry numbers), times the tier.
+var SUPPORTS = {
+  per: 5,
+  stand: { hp: 0.4, invuln: 2.5, down: 3.2 },
+  volley: { delay: 1.4, radius: 6.5, dmg: 34, pulses: 4, gap: 0.2 },
+  // each hero carries this much (City's carry is per unit; here heroes carry a pack mule's worth)
+  heroCarry: 40,
+  // an all-Cavalry squad: hold-out x this (City halves the march)
+  cavHold: 0.6,
+};
+var HOSPITAL = {
+  beds: 8,
+  // City: 3 + 2 x tier Biopoints and 2 + tier seconds each; here scrap
+  cost: (tier) => 3 + 2 * tier,
+  secs: (tier) => 2 + tier,
+  // wounded are lost when this many expeditions have ended without treatment
+  keep: 2,
+};
+// City's Reward Pool (C:4326): a 600 s round pays 0.01 ETH by share among 24 simulated players.
+var POOL = {
+  round: 600,
+  pays: 0.01,
+  players: 24,
+  most: 40,
+  keepHist: 8,
+  say: 'A prototype: the other players and the ETH are simulated. Nothing here is real money.',
+};
+
 var OUTPOST_UNLOCKS = [
   {
     at: 0,
-    what: 'board',
-    say: 'The expedition board. Pick a job and head out through the gate.',
+    what: 'map',
+    say: 'The map table. Pick a beast camp, form a squad, attack.',
+  },
+  {
+    at: 0,
+    what: 'heroes',
+    say: 'The hero hall: your heroes, their levels and stars.',
+  },
+  {
+    at: 0,
+    what: 'muster',
+    say: 'The muster post recruits Infantry, Archers and Cavalry.',
+  },
+  {
+    at: 1,
+    what: 'hospital',
+    say: 'The field hospital treats wounded troops before they are lost.',
+  },
+  {
+    at: 1,
+    what: 'pool',
+    say: 'The Reward Pool takes your Relics for a share of the payout.',
   },
   {
     at: 1,
@@ -1760,11 +1983,6 @@ var OUTPOST_UNLOCKS = [
     at: 2,
     what: 'supply',
     say: 'The quartermaster has medkits and jar grenades.',
-  },
-  {
-    at: 2,
-    what: 'tent',
-    say: 'A Chainer wants to come with you. Meet them at the squad tent.',
   },
   {
     at: 4,
@@ -1779,11 +1997,14 @@ var FRESH_SAVE = {
     revolver: 1,
   },
   loadout: ['revolver', null, null],
+  // the City sends five Infantry with Rook, as City's first squad is
+  troops: { inf: 5, arc: 0, cav: 0 },
 };
 export {
   VIEW,
   PLAYER,
   SAVE_PREFIX,
+  OLD_SAVE_PREFIX,
   FRESH_SAVE,
   OUTPOST_UNLOCKS,
   ZONES,
@@ -1806,4 +2027,24 @@ export {
   WEAPON_ORDER,
   NAME_ADJECTIVES,
   NAME_NOUNS,
+  CAMP_TIERS,
+  campPower,
+  CAMP_RULES,
+  CAMPS,
+  MAP_OUTPOST,
+  MAP_LANDS,
+  ODDS,
+  WOUNDS,
+  RARITY,
+  HERO_CLASSES,
+  HEROES,
+  HERO_ORDER,
+  HERO_RULES,
+  TROOPS,
+  TROOP_ORDER,
+  tierK,
+  MUSTER,
+  SUPPORTS,
+  HOSPITAL,
+  POOL,
 };
