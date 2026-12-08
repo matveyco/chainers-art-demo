@@ -112,7 +112,7 @@ class Hud {
       <div class="hud-top">
         <div id="compass"><div class="strip"></div><div id="compass-marks"></div></div><div id="compass-line"></div>
         <div id="objective" class="hide"><i></i><span class="t"></span><span class="d"></span><span class="n cap"></span></div>
-        <div id="holdout" class="hide"><div class="lbl"><i></i><span class="cap">Hold out at the beacon</span></div><span class="clock"></span><div class="pips"></div></div>
+        <div id="holdout" class="hide"><div class="lbl"><i></i><span class="cap">Hold out at the beacon</span></div><span class="clock"></span><div class="pips"></div><div class="note"><b></b><small></small></div></div>
         <div id="leader-bar" class="hide"><span class="cap"></span><div class="hbar"><i></i></div></div>
         <div id="boss" class="hide"><div class="head"><span class="name"></span><span class="hint"></span></div><div class="segs"></div><div class="foot"><span class="cap ph"></span><span class="cap pc"></span></div></div>
       </div>
@@ -177,6 +177,7 @@ class Hud {
       holdout: pick('#holdout'),
       holdClock: pick('#holdout .clock'),
       holdPips: pick('#holdout .pips'),
+      holdNote: pick('#holdout .note'),
       leader: pick('#leader-bar'),
       leaderName: pick('#leader-bar .cap'),
       leaderBar: pick('#leader-bar .hbar i'),
@@ -594,6 +595,7 @@ class Hud {
         slot.t = sig;
         slot.el.textContent = text;
         slot.el.classList.toggle('out', out);
+        slot.el.classList.toggle('inf', text === '∞');
       }
     }
     if (!weapon) return;
@@ -621,7 +623,12 @@ class Hud {
     const infinite = ammo.reserve === 1 / 0,
       reserveText = beam || arsenal.free ? '' : '/ ' + (infinite ? '∞' : ammo.reserve),
       reserveState = beam || arsenal.free || infinite ? '' : ammo.reserve <= 0 ? 'none' : ammo.reserve <= weapon.mag * 2 ? 'few' : '';
-    this._set('res', reserveText, (text) => (dom.reserve.textContent = text));
+    // The never-dry reserve (Peacemaker): the infinity sign drawn at numeral size, as in artboard 02 (at the 20 px
+    // reserve size its glyph is a flat dash).
+    this._set('res', reserveText, (text) => {
+      if (infinite && text) dom.reserve.innerHTML = '/ <b class="inf">∞</b>';
+      else dom.reserve.textContent = text;
+    });
     this._set('resState', reserveState, (state) => {
       dom.reserve.className = state;
       dom.ammoNote.classList.toggle('hide', !state);
@@ -735,7 +742,13 @@ class Hud {
     });
     this._set('goalD', dist, (m) => (dom.objDist.textContent = m >= 0 ? m + ' m' : ''));
     this._set('goalN', run && steps.length ? `Step ${index + 1} of ${steps.length}` : '', (text) => (dom.objStep.textContent = text));
-    this._set('holdOn', !!holding, (on) => dom.holdout.classList.toggle('hide', !on));
+    this._set('holdOn', !!holding, (on) => {
+      dom.holdout.classList.toggle('hide', !on);
+      if (!on && dom.holdNote) {
+        dom.holdNote.classList.remove('on');
+        this.holdNoteT = 0;
+      }
+    });
     if (holding) {
       const left = Math.max(0, Math.ceil(run.holdT));
       this._set('hold', left, (secs) => {
@@ -1116,6 +1129,7 @@ class Hud {
     this.tgtT -= dt;
     const mob = this.tgtMob,
       show = !!mob && mob.alive && this.tgtT > 0;
+    if (!show) this.plateMob = null;
     this._set('tgton', show ? mob.id : 0, (id) => {
       dom.tgt.classList.toggle('hide', !id);
       if (id) {
@@ -1125,7 +1139,67 @@ class Hud {
     });
     if (show) {
       this._set('tgtw', Math.round((mob.hp / mob.maxHp) * 100), (pct) => (dom.tgtBar.style.transform = `scaleX(${pct / 100})`));
+      // Name and bar sit just above the beast's head (its drawn head box, else the top of the drawn model), so they
+      // read as part of the target; kept on screen when the head is out of view at the top.
+      const top = this._headTop(mob),
+        scr = this.g.engine.toScreen(top.x, top.y, top.z, this._tscr || (this._tscr = { x: 0, y: 0 })),
+        s = this.scale,
+        vw = window.innerWidth,
+        vh = window.innerHeight;
+      let tr = 'none';
+      this.plateMob = null;
+      if (scr) {
+        const x = clamp(scr.x, 90 * s, vw - 90 * s) - vw / 2,
+          y = clamp(scr.y - 6 * s, 56 * s, vh - 150 * s) - vh / 2;
+        tr = `translate(${Math.round(x)}px, ${Math.round(y)}px) translate(0, -100%) scale(${s.toFixed(3)})`;
+        // the plate's top on screen (name ~17 px, gap 4, bar 5): this beast's damage numbers rise above it
+        this.plateMob = mob;
+        this.plateTop = y + vh / 2 - 28 * s;
+      }
+      this._set('tgtTr', tr, (t) => {
+        dom.tgt.style.transform = t === 'none' ? '' : t;
+        dom.tgt.style.visibility = t === 'none' ? 'hidden' : '';
+      });
     }
+  }
+  // World point just above a beast's head: over its head node's drawn box (followed through every pose), at the
+  // height of whatever part of the drawn model stands highest (a bear's hump, a back of crystals), so the plate
+  // clears the silhouette; without a head node, over the beast at the top of its drawn bounds, else its listed size.
+  _headTop(mob) {
+    const out = this._htop || (this._htop = { x: 0, y: 0, z: 0 }),
+      zone = mob.parts && mob.parts.headZone,
+      top = this._modelTop(mob);
+    if (zone && zone.n && zone.n.getWorldTransform) {
+      const m = zone.n.getWorldTransform().data,
+        lx = zone.c.x,
+        ly = zone.max[1],
+        lz = zone.c.z;
+      out.x = m[0] * lx + m[4] * ly + m[8] * lz + m[12];
+      out.y = Math.max(m[1] * lx + m[5] * ly + m[9] * lz + m[13], top) + 0.08;
+      out.z = m[2] * lx + m[6] * ly + m[10] * lz + m[14];
+      return out;
+    }
+    out.x = mob.x;
+    out.z = mob.z;
+    out.y = top > -1 / 0 ? top + 0.08 : mob.y + (mob.def.size ? mob.def.size[1] * (mob.sc || 1) : 1.5);
+    return out;
+  }
+  // Top of a beast's drawn model this frame (world bounds of its visible meshes), -Infinity when it has none.
+  _modelTop(mob) {
+    let mis = mob._hudMis;
+    if (!mis) {
+      mis = mob._hudMis = [];
+      const walk = (node) => {
+        if (node.render) mis.push(...node.render.meshInstances);
+        for (const child of node.children || []) walk(child);
+      };
+      if (mob.model) walk(mob.model);
+    }
+    let topY = -1 / 0;
+    for (const mi of mis) {
+      if (mi.visible !== false && mi.aabb) topY = Math.max(topY, mi.aabb.center.y + mi.aabb.halfExtents.y);
+    }
+    return topY;
   }
   dry() {
     this.dryT = 1;
@@ -1248,19 +1322,14 @@ class Hud {
       player = game.player,
       layer = this.d.marks,
       vw = window.innerWidth,
-      vh = window.innerHeight;
-    let used = 0;
+      vh = window.innerHeight,
+      s = this.scale,
+      list = this._markList || (this._markList = []);
+    list.length = 0;
     for (const mark of game.marks()) {
       const dist = Math.hypot(mark.x - player.pos.x, mark.z - player.pos.z),
         always = mark.kind === 'goal' || mark.kind === 'focus' || mark.kind === 'mate' || mark.kind === 'horde';
       if ((!always && dist > 46) || (dist < 4 && mark.kind !== 'focus')) continue;
-      let el = this.markEls[used];
-      if (!el) {
-        el = document.createElement('div');
-        el.innerHTML = '<i></i><span></span>';
-        layer.appendChild(el);
-        this.markEls.push(el);
-      }
       const wy = mark.wy !== void 0 ? mark.wy : game.level.heightAt(mark.x, mark.z) + (mark.y || 2),
         scr = engine.toScreen(mark.x, wy, mark.z, this._scr || (this._scr = { x: 0, y: 0 }));
       let edge = false,
@@ -1278,15 +1347,77 @@ class Hud {
         sy = clamp(vh / 2 - Math.cos(ang) * rad, vh * 0.24, vh - (this.v.hint ? 215 : 140) * this.scale);
         edge = true;
       } else continue;
+      const label = mark.label || MARK_LABEL[mark.kind] || '';
+      list.push({
+        kind: mark.kind,
+        dist,
+        sx,
+        sy,
+        edge,
+        text: mark.kind === 'focus' ? '' : (label ? label + ' \xB7 ' : '') + Math.round(dist) + ' m',
+        // the active ones first (objective, downed mate, focus target, horde), then the nearer
+        rank: (mark.kind === 'goal' || mark.kind === 'mate' || mark.kind === 'focus' ? 0 : mark.kind === 'horde' ? 1 : 2) * 1e4 + dist,
+      });
+    }
+    // Markers on nearly the same bearing must not print over each other: each label, in rank order, takes the first
+    // free slot at its point or stacked one row above the label in its way; with no free slot it drops its text
+    // and stays a diamond (only the nearer or active one keeps its label).
+    list.sort((a, b) => a.rank - b.rank);
+    const boxes = this._markBoxes || (this._markBoxes = []),
+      fs = Math.max(12, 13 * s),
+      icon = 14 * s,
+      rowH = icon + 3 + fs * 1.25;
+    boxes.length = 0;
+    const hits = (x0, y0, x1, y1) => {
+      for (const b of boxes) if (x0 < b.x1 && x1 > b.x0 && y0 < b.y1 && y1 > b.y0) return b;
+      return null;
+    };
+    const dot = icon / 2 + 2;
+    for (const m of list) {
+      const w = Math.max(icon, m.text.length * fs * 0.58 + 6),
+        h = m.text ? rowH : icon;
+      m.short = m.skip = false;
+      let y = m.sy,
+        b = hits(m.sx - w / 2, y - h / 2, m.sx + w / 2, y + h / 2);
+      if (b && m.text) {
+        // one row up: stacked above what is in its way, the same bearing
+        y = b.y0 - h / 2 - 2;
+        if (y - h / 2 < 60 || hits(m.sx - w / 2, y - h / 2, m.sx + w / 2, y + h / 2)) m.short = true;
+      }
+      if (m.short) {
+        // the diamond alone, moved up the bearing past any label or diamond under it; dropped if none is free
+        y = m.sy;
+        for (let i = 0; i < 4 && (b = hits(m.sx - dot, y - dot, m.sx + dot, y + dot)); i++) y = b.y0 - dot - 1;
+        if (b || y - dot < 60) {
+          m.skip = true;
+          continue;
+        }
+      }
+      m.sy = y;
+      const hw = m.short ? dot : w / 2,
+        hh = m.short ? dot : h / 2;
+      boxes.push({ x0: m.sx - hw, y0: y - hh, x1: m.sx + hw, y1: y + hh });
+    }
+    let used = 0;
+    for (const m of list) {
+      if (m.skip) continue;
+      let el = this.markEls[used];
+      if (!el) {
+        el = document.createElement('div');
+        el.innerHTML = '<i></i><span></span>';
+        layer.appendChild(el);
+        this.markEls.push(el);
+      }
       const cls =
         'wmark ' +
-        (mark.kind === 'goal' ? 'goal' : mark.kind === 'mate' ? 'mate' : mark.kind === 'focus' ? 'focus' : mark.kind === 'horde' ? 'horde' : 'side') +
-        (edge ? ' edge' : '');
+        (m.kind === 'goal' ? 'goal' : m.kind === 'mate' ? 'mate' : m.kind === 'focus' ? 'focus' : m.kind === 'horde' ? 'horde' : 'side') +
+        (m.edge ? ' edge' : '') +
+        (m.short ? ' short' : '');
       if (el._c !== cls) {
         el._c = cls;
         el.className = cls;
       }
-      const t = `translate(${Math.round(sx)}px, ${Math.round(sy)}px) translate(-50%, -50%)`;
+      const t = `translate(${Math.round(m.sx)}px, ${Math.round(m.sy)}px) translate(-50%, -50%)`;
       if (el._t !== t) {
         el._t = t;
         el.style.transform = t;
@@ -1295,8 +1426,7 @@ class Hud {
         el._h = false;
         el.style.display = '';
       }
-      const label = mark.label || MARK_LABEL[mark.kind] || '',
-        text = mark.kind === 'focus' ? '' : (label ? label + ' \xB7 ' : '') + Math.round(dist) + ' m';
+      const text = m.short ? '' : m.text;
       if (el._x !== text) {
         el._x = text;
         el.lastChild.textContent = text;
@@ -1407,6 +1537,8 @@ class Hud {
         }
         continue;
       }
+      // never on top of the aimed beast's name plate: above it
+      if (mob && mob === this.plateMob) at.y = Math.min(at.y, this.plateTop - 2 * s);
       const pop = this.reduced ? 1 : num.pop < 0.08 ? 1.25 - (num.pop / 0.08) * 0.25 : 1,
         rise = killed && !this.reduced ? Math.min(1, age / 0.6) * 24 * s : 0,
         tr = `translate(${Math.round(at.x)}px, ${Math.round(at.y - rise)}px) translate(-50%, -100%) scale(${pop.toFixed(2)})`,
@@ -1594,6 +1726,16 @@ class Hud {
     }
   }
   banner(title, sub = '') {
+    // Mid hold-out (an elite's intro while the waves close in) the card is a short line under the wave pips at the
+    // top, not a title over the middle of the view.
+    const note = this.d.holdNote;
+    if (this.v.holdOn && note) {
+      note.querySelector('b').textContent = title;
+      note.querySelector('small').textContent = sub;
+      note.classList.add('on');
+      this.holdNoteT = 3.4;
+      return;
+    }
     const el = this.d.banner;
     el.querySelector('b').textContent = title;
     el.querySelector('small').textContent = sub;
@@ -1616,6 +1758,10 @@ class Hud {
     if (this.bannerT > 0) {
       this.bannerT -= dt;
       if (this.bannerT <= 0) this.d.banner.classList.remove('on');
+    }
+    if (this.holdNoteT > 0) {
+      this.holdNoteT -= dt;
+      if (this.holdNoteT <= 0 && this.d.holdNote) this.d.holdNote.classList.remove('on');
     }
   }
   gain(what) {
