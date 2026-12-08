@@ -172,6 +172,7 @@ class Panels {
       this.tunePick = null;
     } else if (panel === 'result') {
       this._counted = false;
+      this._resultAt = performance.now();
     }
   }
   close(relock = true) {
@@ -192,7 +193,7 @@ class Panels {
       <span><span class="f-key">W</span><span class="f-key">A</span><span class="f-key">S</span><span class="f-key">D</span> Move</span><span><span class="f-key">Mouse</span> Look \xB7 fire \xB7 aim</span>
       <span>${keyCap('sprint')} Sprint</span><span>${keyCap('jump')} Jump</span><span>${keyCap('crouch')} Crouch \xB7 slide when sprinting</span><span>${keyCap('dash')} Dash</span>
       <span>${keyCap('reload')} Reload</span><span><span class="f-key">1</span><span class="f-key">2</span><span class="f-key">3</span> Guns</span><span>${keyCap('melee')} Rifle butt</span><span>${keyCap('grenade')} Jar grenade</span>
-      <span>${keyCap('heal')} Medkit</span><span>${keyCap('use')} Use</span><span>${keyCap('order')} Squad: follow / hold</span><span>${keyCap('ping')} Call the volley</span><span><span class="f-key">Esc</span> Menu</span></div></div>`;
+      <span>${keyCap('heal')} Medkit</span><span>${keyCap('use')} Use</span><span>${keyCap('order')} Squad: follow / hold</span><span><span class="f-key">Z</span> Call the volley</span><span><span class="f-key">Esc</span> Menu</span></div></div>`;
   }
   render() {
     const draw = this['_' + this.open];
@@ -217,6 +218,9 @@ class Panels {
     const open = this.open,
       code = ev.code;
     if (open === 'perk' || open === 'pause') return false;
+    // The result card ignores keys for a moment: an Enter/Space meant to skip the march, landing just as the march
+    // ends on its own, must not close the card unseen.
+    if (open === 'result' && performance.now() - this._resultAt < 900) return true;
     if (code === 'Escape') {
       if (open === 'squad') this.act('back-map');
       else if (open === 'result') this.act('res-home');
@@ -891,16 +895,16 @@ class Panels {
       lostLine = bank.lostTroops.length
         ? `<div class="nothing warn">${bank.lostTroops.map((g) => `${g.n} wounded ${troopWord(g.type, g.n)}`).join(', ')} ${bank.lostTroops.reduce((s, g) => s + g.n, 0) === 1 ? 'was' : 'were'} lost: nobody treated them in time.</div>`
         : '',
-      acc = st.shots ? Math.round((st.hits / st.shots) * 100) : 0,
+      acc = st.shots ? `${Math.round((st.hits / st.shots) * 100)} %` : '–',
       stats = [
         [num(result.kills), 'Kills'],
-        [`${acc} %`, 'Accuracy'],
+        [acc, 'Accuracy'],
         [num(st.headHits || 0), 'Headshots'],
         [num(st.weakHits || 0), 'Hits on weak spots'],
         [num(st.dmg || 0), 'Damage dealt'],
         [fmtClock(result.time), 'Time'],
         [st.standsTotal ? `${st.standsUsed} of ${st.standsTotal}` : '–', 'Stands used'],
-        [st.bestCombo ? `\xD7${st.bestCombo}` : '–', 'Best streak'],
+        [st.bestCombo ? `\xD7${st.bestCombo}` : '–', 'Best squad streak'],
       ]
         .map(([v, k]) => `<div><b>${v}</b><span>${k}</span></div>`)
         .join(''),

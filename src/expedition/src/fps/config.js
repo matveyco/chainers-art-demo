@@ -1733,8 +1733,9 @@ var CAMP_RULES = {
   // guaranteed on a win (City C:4317): Relics 3 + 2L, Hero XP 10 + 10L
   relics: (level) => 3 + 2 * level,
   xp: (level) => 10 + 10 * level,
-  // up to: the camp's stash of scrap, carried home on a win by the haul (City's goods, limited by carry)
-  stash: (level) => 40 + 30 * level,
+  // up to: the camp's stash of scrap, carried home on a win by the haul (City's goods, limited by carry). Sized to
+  // the old job pay (60-380 scrap by threat): the haul is the main scrap income besides pickups.
+  stash: (level) => 60 + 40 * level,
   // chance: [probability, fragments]. A camp: one fragment of a random hero, 3 % (City). A Rescue frees a Chainer who
   // brings three, 30 % of the time. A lair always gives five of a hero you do not have yet.
   frag: { camp: [0.03, 1], rescue: [0.3, 3], lair: [1, 5] },
@@ -1924,7 +1925,8 @@ var SUPPORTS = {
   per: 5,
   stand: { hp: 0.4, invuln: 2.5, down: 3.2 },
   volley: { delay: 1.4, radius: 6.5, dmg: 34, pulses: 4, gap: 0.2 },
-  heroCarry: 20,
+  // each hero carries this much (City's carry is per unit; here heroes carry a pack mule's worth)
+  heroCarry: 40,
   // an all-Cavalry squad: hold-out x this (City halves the march)
   cavHold: 0.6,
 };

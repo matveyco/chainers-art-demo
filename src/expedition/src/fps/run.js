@@ -99,16 +99,20 @@ class Run {
       : null;
     this.baseLoss = plan ? lossShare(plan.power, plan.enemy, true) : 0;
     const troops = plan ? plan.count : 0;
+    // The haul is filled even when only heroes went (they carry too); supports.haul is the same object.
+    this.haul = { carried: 0, cap: plan ? plan.haulCap : 0 };
     this.supports = troops
       ? {
           stand: { left: plan.stands, total: plan.stands },
           volley: { left: plan.volleys, total: plan.volleys, called: false },
-          haul: { carried: 0, cap: plan.haulCap },
+          haul: this.haul,
         }
       : null;
+    // Seeded with the starting estimate, so the HUD gets no +1 chips before anything has happened.
+    const start = this._woundCounts(this.woundShare(true));
     this.wounded = {
-      count: 0,
-      byType: { inf: 0, arc: 0, cav: 0 },
+      count: start.count,
+      byType: start.byType,
       forecast: plan ? plan.about : 0,
     };
     this._woundT = 0;
@@ -1378,7 +1382,9 @@ class Run {
           if (j % 3 === 0) game.fx.burst('dust', ax, ay + 0.1, az, 2, 0.7);
         }
         game.sfx.at('spit', x, z, 0.9);
-        game.mobs.blast(x, y + 0.8, z, V.radius, dmg, { owner: game.player, weapon: 'volley', knock: 1.5 });
+        // No owner: the arrows are the Archers', not the player's shots, so they give no hitmarker, hit sound,
+        // damage number or damage-dealt stat; their kills get the HUD's kill line ("Volley · Wolf").
+        game.mobs.blast(x, y + 0.8, z, V.radius, dmg, { owner: null, weapon: 'volley', knock: 1.5 });
       });
     }
     return true;
@@ -1397,27 +1403,44 @@ class Run {
   get progress() {
     return clamp(this.step / Math.max(1, this.steps.length - 1), 0, 1);
   }
-  // City's loss share moved by what happened: events push it up, a clean fight pulls it to the floor.
+  // City's loss share moved by what happened: the job's progress slides it from City's share to the floor, and
+  // every event adds its share on top of that slide (so one breach costs its 1.5 %, not the clean-play credit).
   woundShare(won = true) {
     if (!won) return WOUNDS.defeat;
-    if (!this.events.length) {
-      return WOUNDS.min + (Math.max(WOUNDS.min, this.baseLoss) - WOUNDS.min) * (1 - this.progress);
-    }
-    return clamp(this.baseLoss + this.woundAdd, WOUNDS.min, WOUNDS.max);
+    const slide = WOUNDS.min + (Math.max(WOUNDS.min, this.baseLoss) - WOUNDS.min) * (1 - this.progress);
+    return clamp(slide + this.woundAdd, WOUNDS.min, WOUNDS.max);
   }
+  // The share spread over the troop types by largest remainders: the total is round(sent × share), as City's
+  // forecast, never a type rounded up on its own.
   _woundCounts(share) {
-    const byType = { inf: 0, arc: 0, cav: 0 };
-    let count = 0;
+    const byType = { inf: 0, arc: 0, cav: 0 },
+      sent = {};
+    let total = 0;
     for (const type of TROOP_ORDER) {
-      const sent = this.plan ? this.plan.troops[type] : 0;
-      byType[type] = Math.min(sent, Math.round(sent * share));
-      count += byType[type];
+      sent[type] = this.plan ? this.plan.troops[type] || 0 : 0;
+      total += sent[type];
     }
-    return { count: count, byType: byType };
+    const count = Math.min(total, Math.round(total * share));
+    let left = count;
+    const rest = [];
+    for (const type of TROOP_ORDER) {
+      const exact = sent[type] * share;
+      byType[type] = Math.min(sent[type], Math.floor(exact));
+      left -= byType[type];
+      rest.push({ type: type, frac: exact - Math.floor(exact) });
+    }
+    rest.sort((a, b) => b.frac - a.frac);
+    for (const entry of rest) {
+      if (left <= 0) break;
+      if (byType[entry.type] < sent[entry.type]) {
+        byType[entry.type]++;
+        left--;
+      }
+    }
+    return { count: count - left, byType: byType };
   }
   _loop(dt) {
-    const game = this.g,
-      supports = this.supports;
+    const game = this.g;
     if (!this.plan) return;
     // beasts reaching the beacon during the hold-out
     if (this.steps[this.step] === 'Hold out') {
@@ -1433,9 +1456,7 @@ class Run {
         }
       }
     }
-    if (supports) {
-      supports.haul.carried = Math.round(Math.min(supports.haul.cap, this.info ? this.info.stash : 0) * this.progress);
-    }
+    this.haul.carried = Math.round(Math.min(this.haul.cap, this.info ? this.info.stash : 0) * this.progress);
     // the live estimate, a few times a second
     if ((this._woundT -= dt) > 0) return;
     this._woundT = 0.25;
@@ -1451,7 +1472,7 @@ class Run {
   // always wounded, so the hospital has a patient).
   finalWounds(won) {
     const result = this._woundCounts(this.woundShare(won));
-    if (won && this.plan && !this.g.meta.s.wins && !result.count) {
+    if (won && this.plan && !this.g.meta.s.firstCamp && !result.count) {
       const type = TROOP_ORDER.find((t) => this.plan.troops[t] > 1);
       if (type) {
         result.byType[type] = 1;
@@ -1469,19 +1490,22 @@ class Run {
         prev = groups.get(key);
       groups.set(key, { line: event.line, n: (prev ? prev.n : 0) + 1, kind: event.kind });
     }
-    return [...groups.values()].map((group) =>
+    const lines = [...groups.values()].map((group) =>
       group.kind === 'stand'
         ? `${group.n === 1 ? 'one stand' : group.n + ' stands'} used`
         : group.kind === 'breach'
           ? `${group.n} ${group.n === 1 ? 'beast' : 'beasts'} at the beacon`
           : group.line,
     );
+    // a defeat sets the 60 % by itself: say so first, the events only came before it
+    if (this.over && !this.over.won) lines.unshift(this.gaveUp ? 'a defeat (gave up)' : 'a defeat');
+    return lines;
   }
   end(won) {
     if (!this.over) {
       if (won) {
         this.step = this.steps.length - 1;
-        if (this.supports) this._loop(0);
+        this._loop(0);
       }
       this.over = {
         won: won,

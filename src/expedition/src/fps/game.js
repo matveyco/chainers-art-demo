@@ -618,11 +618,13 @@ class Game {
       this.panels.march({ ...march, status: status, t: t, built: built });
       if (built && t * 1000 >= wait) finish();
     };
+    // The skip keys belong to the march alone: swallowed before the game's own listeners (the result card would
+    // take the same Enter/Esc as "home" and close at once; Space would make the player jump in the mission).
     const onKey = (ev) => {
-      if ((ev.code === 'Space' || ev.code === 'Enter' || ev.code === 'Escape') && built) {
-        ev.preventDefault();
-        finish();
-      }
+      if (ev.code !== 'Space' && ev.code !== 'Enter' && ev.code !== 'Escape') return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      if (built && !ev.repeat) finish();
     };
     window.addEventListener('keydown', onKey, true);
     const timer = setInterval(tick, 100);
@@ -904,9 +906,17 @@ class Game {
       };
     }
     if (tut === 'pool') {
+      // No Relics yet (the first expedition was lost): the way to the pool goes through the map table.
+      if (meta.s.res.err <= 0) {
+        return {
+          station: 'map',
+          goal: 'Win Relics at a camp, then put them into the Reward Pool',
+          banner: ['No Relics yet', 'Clear a camp: its Relics go into the Reward Pool'],
+        };
+      }
       return {
         station: 'pool',
-        goal: meta.s.res.err > 0 ? 'Put your Relics into the Reward Pool' : 'Win Relics at a camp, then put them into the Reward Pool',
+        goal: 'Put your Relics into the Reward Pool',
         banner: ['The camp left Relics behind', 'Put them into the Reward Pool for a share of the payout'],
       };
     }
@@ -1018,7 +1028,7 @@ class Game {
         medkits: arsenal.medkits,
         nades: arsenal.nades,
         wounded: run.over.wounded.byType,
-        haul: run.supports ? run.supports.haul.carried : 0,
+        haul: run.haul.carried,
         squadSize: plan ? plan.heroes.length : 0,
         stats: {
           shots: run.shots,
@@ -1041,6 +1051,9 @@ class Game {
       };
     result.bank = this.meta.finish(result);
     this.lastResult = result;
+    // a perk choice still on screen has nothing left to choose for
+    if (this.panels.open === 'perk') this.panels.close(false);
+    this.choosing = false;
     this.sfx.play(won ? 'win' : 'lose');
     this.sfx.music(null);
     // Coming home: the march overlay with the outcome line, the outpost built behind it, then the result card.
@@ -1048,8 +1061,13 @@ class Game {
       this._march(
         'back',
         { info: run.info, plan: plan, leg: Math.min(plan ? plan.leg : 6, 6), job: run.def, zone: run.zone, n: this.meta.s.runs, result: result },
-        () => this.toOutpost(false, () => {}),
         () => {
+          this.toOutpost(false, () => {});
+          // the outpost stands behind the overlay, but stays shut (no pause sheet, no payout card) until it lifts
+          this.mode = 'loading';
+        },
+        () => {
+          this.mode = 'outpost';
           this.panels.show('result', result);
         },
       );

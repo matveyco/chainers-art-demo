@@ -38,6 +38,39 @@ const M = await import(pathToFileURL(file).href);
 fs.rmSync(file);
 const { config: C } = M;
 
+// Run's wounded maths, with the engine stubbed out (Run imports pc only for vectors).
+const runOut = await esbuild.build({
+  stdin: { contents: `export { Run } from './run.js';`, resolveDir: FPS, loader: 'js' },
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  write: false,
+  logLevel: 'silent',
+  plugins: [
+    {
+      name: 'stub-engine',
+      setup(build) {
+        build.onResolve({ filter: /world\/engine\.js$/ }, () => ({ path: 'engine', namespace: 'stub' }));
+        build.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: 'export const pc = { Vec3: class { constructor(){ this.x=0; this.y=0; this.z=0; } } };', loader: 'js' }));
+      },
+    },
+  ],
+});
+const runFile = path.join(os.tmpdir(), `exp-run-${process.pid}-${Date.now()}.mjs`);
+fs.writeFileSync(runFile, runOut.outputFiles[0].text);
+const { Run } = await import(pathToFileURL(runFile).href);
+fs.rmSync(runFile);
+// A Run without a game: just the fields the wounded maths read.
+const fakeRun = (troops, baseLoss, step = 0) =>
+  Object.assign(Object.create(Run.prototype), {
+    plan: { troops },
+    baseLoss,
+    woundAdd: 0,
+    events: [],
+    step,
+    def: { steps: ['Find', 'Fight', 'Hold out', 'Wagon'] },
+  });
+
 let passed = 0;
 const test = (name, fn) => {
   fn();
@@ -82,7 +115,7 @@ test('a fresh profile: Rook, five Infantry, camp 1 looks easy', () => {
   assert.equal(plan.cap, 6 + 4 + 1);
   assert.equal(plan.stands, 1);
   assert.equal(plan.volleys, 0);
-  assert.equal(plan.haulCap, 20 + 5 * 6);
+  assert.equal(plan.haulCap, 40 + 5 * 6);
   assert.equal(plan.why, null);
   assert.equal(meta.campState('camp5').state, 'locked');
   assert.equal(meta.campState('lair_tusker').why, 'Clear camp 4 first');
@@ -115,12 +148,12 @@ test('the first win: Relics, Hero XP, 10 Vela fragments, at least the forecast w
   assert.deepEqual(meta.s.wounded, [{ type: 'inf', tier: 1, n: 1, left: 2 }]);
   assert.equal(meta.s.tut, 'hospital');
   assert.equal(meta.campState('camp1').state, 'empty');
-  assert.equal(bank.haul, 50, 'Rook + 5 Infantry carry 50 of the 70 in the stash');
-  assert.equal(meta.s.scrap, 50 + 50);
+  assert.equal(bank.haul, 70, 'Rook + 5 Infantry carry 70 of the 100 in the stash');
+  assert.equal(meta.s.scrap, 50 + 70);
   // The hospital: one bed, 5 scrap, back after 3 s
   const t = meta.treat(0);
   assert.equal(t.ok, true);
-  assert.equal(meta.s.scrap, 95);
+  assert.equal(meta.s.scrap, 115);
   assert.equal(meta.bedsUsed(), 1);
   assert.equal(meta.hospitalTick(Date.now() / 1000 + 4).length, 1);
   assert.equal(meta.s.troops.inf, 5);
@@ -259,6 +292,55 @@ test('every camp maps onto the mission generator', () => {
     assert.ok(info.pack.length >= 2, camp.id + ' pack');
     assert.ok(info.pack.every((p) => C.MOBS[p.kind]), camp.id + ' pack kinds');
   }
+});
+
+test('a converted v1 profile with old wins still gets City’s scripted first win (Vela)', () => {
+  store.clear();
+  store.set('chainers_fps_v1_Old_2', JSON.stringify({ v: 1, seed: 7, scrap: 10, wins: 4, runs: 6, weapons: { revolver: 1 }, loadout: ['revolver', null, null] }));
+  const meta = new M.MetaProfile('Old_2').load();
+  assert.equal(meta.s.firstCamp, false);
+  const plan = meta.plan('camp1', meta.defaultPick()),
+    bank = meta.finish({ won: true, scrap: 0, shard: 0, kills: 3, offer: meta.offerFor('camp1'), plan, wounded: {}, haul: 0 }, () => 0.99);
+  assert.equal(bank.firstWin, true);
+  assert.ok(meta.owned('vela'), 'Vela joins');
+  assert.equal(meta.s.firstCamp, true);
+  // and only once
+  const bank2 = meta.finish({ won: true, scrap: 0, shard: 0, kills: 3, offer: meta.offerFor('camp2'), plan: meta.plan('camp2', meta.defaultPick()), wounded: {}, haul: 0 }, () => 0.99);
+  assert.equal(bank2.firstWin, false);
+  // a v2 save from before the flag that has won already does not get it again
+  store.clear();
+  store.set('chainers_fps_v2_New_1', JSON.stringify({ v: 2, wins: 2, runs: 3, heroes: { rook: { lvl: 1, stars: 0 } } }));
+  assert.equal(new M.MetaProfile('New_1').load().s.firstCamp, true);
+});
+
+test('live wounded: the per-type counts add up to City’s forecast (largest remainders)', () => {
+  // Rook + Vela, 5 Infantry + 5 Archers at camp 3: share 0.104 -> about 1, not 1 + 1
+  const run = fakeRun({ inf: 5, arc: 5, cav: 0 }, 0.104);
+  const at0 = run._woundCounts(run.woundShare(true));
+  assert.equal(at0.count, 1);
+  assert.equal(at0.byType.inf + at0.byType.arc + at0.byType.cav, 1);
+  for (const [troops, share] of [
+    [{ inf: 7, arc: 3, cav: 2 }, 0.3],
+    [{ inf: 5, arc: 0, cav: 0 }, 0.6],
+    [{ inf: 1, arc: 1, cav: 1 }, 0.4],
+    [{ inf: 9, arc: 9, cav: 9 }, 0.17],
+  ]) {
+    const total = troops.inf + troops.arc + troops.cav,
+      got = fakeRun(troops, 0)._woundCounts(share);
+    assert.equal(got.count, Math.round(total * share));
+    assert.equal(got.byType.inf + got.byType.arc + got.byType.cav, got.count);
+    for (const t of ['inf', 'arc', 'cav']) assert.ok(got.byType[t] <= troops[t]);
+  }
+});
+
+test('live wounded: an event adds its share to the clean-play slide, not to City’s full share', () => {
+  const run = fakeRun({ inf: 20, arc: 0, cav: 0 }, 0.3, 2); // at the hold-out, 2 of 3 steps done
+  const clean = run.woundShare(true);
+  assert.ok(Math.abs(clean - (0.03 + 0.27 / 3)) < 1e-9);
+  run.events.push({ kind: 'breach' });
+  run.woundAdd += C.WOUNDS.breach;
+  assert.ok(Math.abs(run.woundShare(true) - (clean + C.WOUNDS.breach)) < 1e-9, 'one beast at the beacon costs its share');
+  assert.equal(run.woundShare(false), C.WOUNDS.defeat);
 });
 
 console.log(`\n${passed} passed`);

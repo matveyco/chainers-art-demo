@@ -204,6 +204,9 @@ class MetaProfile {
       pick: { inf: 'rook', arc: null, cav: null },
       runs: 0,
       wins: 0,
+      // City's scripted first camp win (10 Vela fragments, a first wounded) has happened; a v2 flag, so converted
+      // v1 profiles with old wins still get it
+      firstCamp: false,
       kills: 0,
       best: {},
       bosses: {},
@@ -246,6 +249,8 @@ class MetaProfile {
   // Missing fields get their defaults (a save from an older build of v2 stays playable).
   _defaults(data) {
     const fresh = this._fresh();
+    // a v2 save from before the flag: a native v2 win already had the script
+    if (data.firstCamp === undefined) data.firstCamp = !data.from && data.wins > 0;
     for (const key in fresh) {
       if (data[key] === undefined) data[key] = fresh[key];
     }
@@ -888,8 +893,9 @@ class MetaProfile {
       if (save.camps[id].back > 0) save.camps[id].back--;
     }
     if (won) {
-      const firstWin = !save.wins;
+      const firstWin = !save.firstCamp;
       bank.firstWin = firstWin;
+      save.firstCamp = true;
       save.wins++;
       save.zoneWins[offer.zone] = (save.zoneWins[offer.zone] || 0) + 1;
       if (!save.best[offer.zone] || offer.threat > save.best[offer.zone]) save.best[offer.zone] = offer.threat;

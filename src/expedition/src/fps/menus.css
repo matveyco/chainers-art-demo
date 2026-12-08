@@ -38,7 +38,12 @@
 #f-panel.mx {
   display: block;
   z-index: 80;
-  background: rgba(26, 18, 11, 0.97);
+  background: var(--night-1);
+}
+/* a full-screen menu is a place of its own: the HUD (health, prompt, hint) does not show behind it */
+#ui:has(> #f-panel.mx) > .f-hud,
+#ui:has(> #march:not(.hide)) > .f-hud {
+  visibility: hidden;
 }
 #f-panel {
   z-index: 80;
