@@ -89,8 +89,13 @@ class PlayerController {
     }
     // Pose the camera again right before rendering, so offsets the weapon code sets later in the
     // frame (aimOffset, viewPunch) show this frame and not the next one.
+    // Beasts move after the player in a frame (a bite lunges the body forward): push the body
+    // out of them again here, so the frame never shows the inside of a beast.
     if (engine.app && engine.app.on) {
-      engine.app.on('prerender', () => this._pose());
+      engine.app.on('prerender', () => {
+        this._latePush();
+        this._pose();
+      });
     }
   }
   reset() {
@@ -577,31 +582,94 @@ class PlayerController {
       }
     }
   }
-  // Beasts block the body (and so the camera); they are not pushed by it.
+  // Beasts block the body (and so the camera); they are not pushed by it. The block is the beast's
+  // own body seen from above: a box with rounded corners around its parts, turning with its
+  // facing, plus BEAST_SKIN, so the camera stays clear of the snout, the flanks and a
+  // lunging head. A beast charging in is blocked by its old circle until the hit lands (the
+  // charge hit is tested at mob.r + 0.73 m from its centre, inside the snout of most chargers).
   _pushFromBeasts(height) {
     const list = this.beasts && this.beasts.list;
     if (!list) return;
-    const radius = PLAYER.radius;
     for (const beast of list) {
       if (!beast.alive || !(beast.r > 0)) continue;
-      const top = beast.y + (beast.def && beast.def.size ? beast.def.size[1] * (beast.sc || 1) : 1.5);
-      if (top <= this.pos.y + 0.05 || beast.y >= this.pos.y + height) continue;
+      const foot = beastFootprint(beast);
+      if (beast.y + foot.top <= this.pos.y + 0.05 || beast.y >= this.pos.y + height) continue;
       const dx = this.pos.x - beast.x,
-        dz = this.pos.z - beast.z,
-        reach = beast.r * 0.85 + radius,
-        distSq = dx * dx + dz * dz;
-      if (distSq >= reach * reach) continue;
-      const dist = Math.sqrt(distSq),
-        nx = dist > 1e-4 ? dx / dist : Math.sin(this.yaw),
+        dz = this.pos.z - beast.z;
+      let nx, nz, gap;
+      if (foot.circle || (beast.state === 'attack' && beast.atk && beast.atk.kind === 'charge' && !beast.hitDone)) {
+        const reach = beast.r * 0.85 + PLAYER.radius,
+          distSq = dx * dx + dz * dz;
+        if (distSq >= reach * reach) continue;
+        const dist = Math.sqrt(distSq);
+        nx = dist > 1e-4 ? dx / dist : Math.sin(this.yaw);
         nz = dist > 1e-4 ? dz / dist : Math.cos(this.yaw);
-      this.pos.x = beast.x + nx * reach;
-      this.pos.z = beast.z + nz * reach;
+        gap = reach - dist;
+      } else {
+        // the body as drawn slides forward in a bite (lunge) and when shoved (mobs.js animate)
+        const shift = Math.max(0, (beast.lunge || 0) * 0.5 * (beast.sc || 1) + (beast.shove || 0)),
+          bound = foot.bound + shift;
+        if (dx * dx + dz * dz >= bound * bound) continue;
+        // world -> beast frame (+z is where it faces)
+        const yawRad = (beast.yaw || 0) * DEG2RAD2,
+          cos = Math.cos(yawRad),
+          sin = Math.sin(yawRad),
+          lx = dx * cos - dz * sin - foot.cx,
+          lz = dx * sin + dz * cos - foot.cz - shift,
+          qx = clamp(lx, -foot.ax, foot.ax),
+          qz = clamp(lz, -foot.az, foot.az),
+          ox = lx - qx,
+          oz = lz - qz,
+          dist = Math.hypot(ox, oz),
+          reach = foot.rho + BEAST_SKIN;
+        if (dist >= reach) continue;
+        let ux, uz;
+        gap = reach - dist;
+        if (dist > 1e-4) {
+          ux = ox / dist;
+          uz = oz / dist;
+        } else if (foot.ax - Math.abs(lx) < foot.az - Math.abs(lz)) {
+          // deep inside (a beast landed on us): out of the nearer side
+          ux = lx < 0 ? -1 : 1;
+          uz = 0;
+          gap += foot.ax - Math.abs(lx);
+        } else {
+          ux = 0;
+          uz = lz < 0 ? -1 : 1;
+          gap += foot.az - Math.abs(lz);
+        }
+        // beast frame -> world
+        nx = ux * cos + uz * sin;
+        nz = -ux * sin + uz * cos;
+      }
+      this.pos.x += nx * gap;
+      this.pos.z += nz * gap;
       const into = this.vel.x * nx + this.vel.z * nz;
       if (into < 0) {
         this.vel.x -= nx * into;
         this.vel.z -= nz * into;
       }
     }
+  }
+  // The beast push of a step, once more after the beasts have moved this frame; the drawn body
+  // (prevPos, renderPos) moves with it.
+  _latePush() {
+    if (!this.beasts || !this.level.solids) return;
+    const cfg = PLAYER,
+      height = this.crouching || this.sliding > 0 ? 1.1 : cfg.height,
+      x = this.pos.x,
+      z = this.pos.z;
+    this._pushFromBeasts(height);
+    if (this.pos.x === x && this.pos.z === z) return;
+    if (this.level.solids.resolve(this.pos, cfg.radius, this.pos.y, height, this.onGround ? cfg.step : cfg.airStep, this._contact)) {
+      this._clip(this._contact);
+    }
+    const dx = this.pos.x - x,
+      dz = this.pos.z - z;
+    this.prevPos.x += dx;
+    this.prevPos.z += dz;
+    this.renderPos.x += dx;
+    this.renderPos.z += dz;
   }
   // Gravity and floor. The floor test is swept: any walkable top between the feet before and after
   // this step (or up to one step above them) is landed on, so fast falls never skip a top.
@@ -818,6 +886,68 @@ class PlayerController {
     rollQuat.setFromEulerAngles(0, 0, this.roll + this.punchVR + shakeR);
     this.cam.setRotation(yawQuat.mul(pitchQuat).mul(rollQuat));
   }
+}
+// Room the player's centre keeps from a beast's body (the old circle used the full body radius,
+// 0.38 m, but around the circle, not the body). It covers the near plane, the view bob and a
+// lunging head.
+var BEAST_SKIN = 0.32;
+var _footInv = new pc.Mat4();
+var _footVec = new pc.Vec3();
+// A beast's outline from above, in its own frame (+z = facing), measured once from its hit
+// volumes as they stand after spawn: a rounded box with centre (cx, cz), straight half-lengths
+// (ax, az) and corner radius rho; `top` above its feet; `bound` is a broad-phase
+// radius around its origin. Also sets beast.front: how far ahead of its origin the player's
+// centre is held (mobs.js stops a chase there, so a beast does not shove the player).
+function beastFootprint(beast) {
+  if (beast._foot) return beast._foot;
+  const size = beast.def && beast.def.size,
+    top = size ? size[1] * (beast.sc || 1) : 1.5,
+    vols = beast.parts && beast.parts.vols;
+  let foot = null;
+  if (vols && vols.length && beast.e && beast.e.getWorldTransform) {
+    _footInv.copy(beast.e.getWorldTransform()).invert();
+    let minX = 1e9,
+      maxX = -1e9,
+      minZ = 1e9,
+      maxZ = -1e9,
+      maxY = 0;
+    for (const vol of [...vols, ...(beast.parts.armor || [])]) {
+      const world = vol.n.getWorldTransform();
+      for (let c = 0; c < 8; c++) {
+        _footVec.set(c & 1 ? vol.max[0] : vol.min[0], c & 2 ? vol.max[1] : vol.min[1], c & 4 ? vol.max[2] : vol.min[2]);
+        world.transformPoint(_footVec, _footVec);
+        _footInv.transformPoint(_footVec, _footVec);
+        minX = Math.min(minX, _footVec.x);
+        maxX = Math.max(maxX, _footVec.x);
+        minZ = Math.min(minZ, _footVec.z);
+        maxZ = Math.max(maxZ, _footVec.z);
+        maxY = Math.max(maxY, _footVec.y);
+      }
+    }
+    if (maxX > minX && maxZ > minZ) {
+      const hx = (maxX - minX) / 2,
+        hz = (maxZ - minZ) / 2,
+        // corners rounded by half the shorter side: a full stadium left the Snapper's shell
+        // corners uncovered
+        rho = Math.min(hx, hz) * 0.5,
+        cx = (maxX + minX) / 2,
+        cz = (maxZ + minZ) / 2;
+      foot = {
+        circle: false,
+        cx,
+        cz,
+        ax: hx - rho,
+        az: hz - rho,
+        rho,
+        top: Math.max(top, maxY),
+        bound: Math.hypot(cx, cz) + Math.max(hx, hz) + BEAST_SKIN + 0.05,
+      };
+      beast.front = cz + foot.az + rho + BEAST_SKIN;
+    }
+  }
+  // a beast without hit volumes (a test rig's) keeps the old circle
+  beast._foot = foot || { circle: true, top };
+  return beast._foot;
 }
 function accelerate(vel, dirX, dirZ, wishSpeed, gain) {
   const current = vel.x * dirX + vel.z * dirZ,

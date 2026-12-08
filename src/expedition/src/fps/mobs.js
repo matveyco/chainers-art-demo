@@ -1930,7 +1930,7 @@ class Mobs {
           }
           face = faceTo(dirX, dirZ);
         } else {
-          const stopDist = mob.r + (target.radius || 0.4) + 0.5;
+          const stopDist = Math.max(mob.r + (target.radius || 0.4) + 0.5, (mob.front || 0) + 0.25); // mob.front: player.js beastFootprint
           if (dist > stopDist) {
             moveX = way[0];
             moveZ = way[1];
