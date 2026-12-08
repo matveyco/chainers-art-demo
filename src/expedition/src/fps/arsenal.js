@@ -1416,7 +1416,7 @@ class Arsenal {
       });
       if (mob.colors && mob.colors.length) {
         fx.burst('gib', hitX, hitY, hitZ, pellets > 1 ? 1 : 2, 0.45, {
-          colors: mob.colors,
+          colors: fx.meat ? fx.meat(mob.colors, mob.gore) : mob.colors,
           dir: [-dir.x, 0.6, -dir.z],
           angle: 50,
           speed: 0.6,

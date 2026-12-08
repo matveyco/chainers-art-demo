@@ -1273,7 +1273,7 @@ class Mobs {
       dx /= len;
       dz /= len;
     }
-    this._spill(mob, pos.x, pos.y, pos.z, Math.round(12 + 12 * size), dx, dz, 0.8 + size * 0.35, true);
+    this._spill(mob, pos.x, pos.y, pos.z, Math.round(6 + 4 * size), dx, dz, 0.8 + size * 0.35, true);
     this._unflash(mob);
     this._breakApart(mob, dx, dz, opts.blast ? 1.6 : def.boss ? 0.6 : 1);
     if (mob.e) {
@@ -1302,8 +1302,8 @@ class Mobs {
     } else {
       fx.burst('goo', x, y, z, count, scale, opts);
       if (death) {
-        fx.burst('gib', x, y, z, Math.ceil(count * 0.35), scale * 0.8, {
-          colors: colors,
+        fx.burst('gib', x, y, z, Math.ceil(count * 0.6), scale * 0.8, {
+          colors: fx.meat ? fx.meat(mob.colors, colors) : colors,
         });
       }
     }
