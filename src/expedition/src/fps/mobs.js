@@ -9,16 +9,19 @@ import { MobBaker } from './bake.js';
 // Mobs: every beast of a mission, its AI, hit registration, reactions and death.
 //
 // Hit volumes. At spawn every part node of the model becomes volumes that follow the node
-// (and so every pose, lunge, rear and head turn): each mesh node is cut into slabs along its
-// longest side, each the oriented box of the triangles in it (body, legs, shins, arms, tail,
-// quills…); `head` and `jaw` slabs count as head shots; `armor_*` are boxes with health;
-// `weak_*` are their drawn box plus a sphere of at least HIT_ZONES.weakMin (0.25 m) or
-// weakMinBoss (0.4 m). A ray takes the first box it enters; a plate wins if it is entered no
-// deeper than ARMOR_TOL behind that. A sore counts where its own triangles are the first thing
-// drawn, or where a visible part of it lies within a ring around the ray that makes it at least
-// the minimum sphere wide (_soreHit); a sore under a live plate only where it shows past it.
-// `MOBS[id].hitBoxes[node]` replaces a node's box (model space, scale 1) where the mesh is
-// misleading (the Tusker's head includes its tusks).
+// (and so every pose, lunge, rear and head turn): each mesh node is cut into a few boxes that
+// hug its triangles (fitBoxes: slabs along its longest side, then cuts where they save the most
+// air — body, legs, shins, arms, tail, quills…); `head` and `jaw` boxes count as head shots;
+// `armor_*` are boxes with health; `weak_*` are their drawn box plus a sphere of at least
+// HIT_ZONES.weakMin (0.25 m) or weakMinBoss (0.4 m). A ray takes the first box it enters; the
+// head wins where its own surface is drawn (within HEAD_TOL) behind the air of a body box; a
+// plate wins if it is entered no deeper than ARMOR_TOL behind the first box. A sore counts where
+// its own triangles are the first thing drawn, or where a visible part of it, about as deep as
+// the surface the shot lands on, lies within a ring around the ray that makes it at least the
+// minimum sphere wide (_soreHit); a sore under a live plate only where it shows past it.
+// `MOBS[id].hitBoxes[node]` replaces a node's boxes (model space, scale 1) where the mesh is
+// misleading: the Tusker's head node carries its tusks, so only its skull boxes are head and the
+// tusks are body boxes of their own.
 // Node names read: head, jaw, leg_<fl|fr|bl|br|ml|mr>, shin_<..> (child of a leg, bends),
 // arm_l/r, body|torso (rearing pivot), sway_tail, sway_quills, muzzle, weak_*, armor_*, glow_*,
 // spinZ_*.
@@ -63,7 +66,11 @@ var SLAM_CLEAR = 1.1;
 // Smallest ring (metres) around a ray in which a visible sore still counts (see _soreHit).
 var SORE_SLACK = 0.1;
 var SORE_SLACK_BOSS = 0.16;
+// How much deeper than the surface the shot lands on a sore seen by the ring may lie (plus the ring).
+var SORE_DEPTH = 0.12;
 var ARMOR_TOL = 0.15;
+// A head surface this close behind what the ray meets first (fur, a mane) still takes the shot.
+var HEAD_TOL = 0.15;
 // How far behind the first box an exact triangle check may still find a sore or plate in the open.
 var OPEN_DEPTH = 3;
 // Knock-back: largest change of speed from one hit, and how much faster than its run a beast
@@ -135,11 +142,157 @@ function meshBox(node) {
   }
   return min ? { min: min, max: max } : null;
 }
-// A part's mesh cut into slabs along its longest side (about 0.45 m each, up to 5), each the box
-// of the triangles inside it: a tapering spire, a mound or a long body is hit where it is drawn,
-// not in the air of one big box around it. Shared meshes share the result.
+// A part's mesh as a few boxes that hug its triangles: first cut into slabs along its longest side
+// (about 0.45 m each, up to 5), then boxes are cut in two where that saves the most volume, while a
+// cut leaves at most FIT_KEEP of a box's volume, up to FIT_MAX boxes for a small part and
+// FIT_MAX_BIG for a big one.
+// A tapering spire, a mound, a thin crab leg or the tree on the Snapper's shell is hit where it is
+// drawn, not in the air of one big box around it. Shared meshes share the result.
 var SLAB = 0.45;
+var FIT_MAX = 6;
+var FIT_MAX_BIG = 24;
+var FIT_KEEP = 0.8;
+var FIT_MIN = 0.1;
 var slabCache = new WeakMap();
+// The triangles (node space) of a part as pieces to cut, optionally only those `keep(tris, i)` accepts.
+// A piece is a convex polygon (flat x, y, z list) with its bounds.
+function piecesOf(pts) {
+  const lo = [1e9, 1e9, 1e9],
+    hi = [-1e9, -1e9, -1e9];
+  for (let i = 0; i < pts.length; i += 3) {
+    for (let k = 0; k < 3; k++) {
+      if (pts[i + k] < lo[k]) lo[k] = pts[i + k];
+      if (pts[i + k] > hi[k]) hi[k] = pts[i + k];
+    }
+  }
+  return { pts: pts, lo: lo, hi: hi };
+}
+function triBounds(tris, keep) {
+  const out = [];
+  for (let i = 0; i < tris.length; i += 9) {
+    if (keep && !keep(tris, i)) continue;
+    out.push(piecesOf(Array.prototype.slice.call(tris, i, i + 9)));
+  }
+  return out;
+}
+// The part of a convex polygon on one side of the plane `axis = at` (keepAbove: the side above).
+function clipPoly(pts, axis, at, keepAbove) {
+  const out = [],
+    n = pts.length / 3;
+  for (let i = 0; i < n; i++) {
+    const a = i * 3,
+      b = ((i + 1) % n) * 3,
+      da = keepAbove ? pts[a + axis] - at : at - pts[a + axis],
+      db = keepAbove ? pts[b + axis] - at : at - pts[b + axis];
+    if (da >= 0) out.push(pts[a], pts[a + 1], pts[a + 2]);
+    if ((da >= 0) !== (db >= 0)) {
+      const f = da / (da - db);
+      out.push(pts[a] + (pts[b] - pts[a]) * f, pts[a + 1] + (pts[b + 1] - pts[a + 1]) * f, pts[a + 2] + (pts[b + 2] - pts[a + 2]) * f);
+    }
+  }
+  return out;
+}
+function boundOf(pieces) {
+  const box = { min: [1e9, 1e9, 1e9], max: [-1e9, -1e9, -1e9] };
+  for (const piece of pieces) {
+    for (let k = 0; k < 3; k++) {
+      if (piece.lo[k] < box.min[k]) box.min[k] = piece.lo[k];
+      if (piece.hi[k] > box.max[k]) box.max[k] = piece.hi[k];
+    }
+  }
+  return box;
+}
+// Volume with a floor on each side, so a flat plate still counts as something.
+var boxVol = (box) => Math.max(0.04, box.max[0] - box.min[0]) * Math.max(0.04, box.max[1] - box.min[1]) * Math.max(0.04, box.max[2] - box.min[2]);
+// Pieces cut to `from`…`to` along an axis (a triangle that crosses a cut is clipped to each side).
+function cutPieces(pieces, axis, from, to) {
+  const out = [];
+  for (const piece of pieces) {
+    if (piece.hi[axis] < from || piece.lo[axis] > to) continue;
+    if (piece.lo[axis] >= from && piece.hi[axis] <= to) {
+      out.push(piece);
+      continue;
+    }
+    let pts = piece.pts;
+    if (piece.lo[axis] < from) pts = clipPoly(pts, axis, from, true);
+    if (pts.length && piece.hi[axis] > to) pts = clipPoly(pts, axis, to, false);
+    if (pts.length >= 3) out.push(piecesOf(pts));
+  }
+  return out;
+}
+// A box cut in two at a quarter, the middle or three quarters of each side that is long enough,
+// best (least volume) first.
+var CUTS = [0.25, 0.5, 0.75];
+function splitLeaf(leaf) {
+  const out = [];
+  for (let k = 0; k < 3; k++) {
+    const lo = leaf.box.min[k],
+      hi = leaf.box.max[k];
+    if (hi - lo < FIT_MIN) continue;
+    for (const f of CUTS) {
+      const at = lo + (hi - lo) * f,
+        a = cutPieces(leaf.pieces, k, lo, at),
+        b = cutPieces(leaf.pieces, k, at, hi);
+      if (!a.length || !b.length) continue;
+      const boxA = boundOf(a),
+        boxB = boundOf(b);
+      out.push({ vol: boxVol(boxA) + boxVol(boxB), a: { pieces: a, box: boxA }, b: { pieces: b, box: boxB } });
+    }
+  }
+  return out.sort((p, q) => p.vol - q.vol);
+}
+// The cut worth making in a box, or null: the best single cut if it leaves at most FIT_KEEP of the
+// volume; else (a thin spike on a broad body, where either half still holds a tall box) the cut
+// whose halves, each cut once more, would.
+function bestCut(leaf) {
+  const vol = boxVol(leaf.box),
+    splits = splitLeaf(leaf);
+  if (!splits.length) return null;
+  if (splits[0].vol <= vol * FIT_KEEP) {
+    return { a: splits[0].a, b: splits[0].b, save: vol - splits[0].vol };
+  }
+  let deep = null;
+  for (const split of splits.slice(0, 3)) {
+    let after = 0;
+    for (const child of [split.a, split.b]) {
+      const next = splitLeaf(child)[0];
+      after += next ? Math.min(next.vol, boxVol(child.box)) : boxVol(child.box);
+    }
+    if (after <= vol * FIT_KEEP && (!deep || after < deep.after)) deep = { after: after, split: split };
+  }
+  return deep ? { a: deep.split.a, b: deep.split.b, save: (vol - deep.after) / 2 } : null;
+}
+function fitBoxes(pieces, maxBoxes = 0) {
+  if (!pieces.length) {
+    return [];
+  }
+  const whole = boundOf(pieces),
+    ext = [whole.max[0] - whole.min[0], whole.max[1] - whole.min[1], whole.max[2] - whole.min[2]];
+  // Big parts (a boss's shell with a tree on it) get more boxes than a leg.
+  maxBoxes = maxBoxes || clamp(Math.round(FIT_MAX + 1.6 * (ext[0] + ext[1] + ext[2])), FIT_MAX, FIT_MAX_BIG);
+  const axis = ext[0] >= ext[1] && ext[0] >= ext[2] ? 0 : ext[1] >= ext[2] ? 1 : 2,
+    count = clamp(Math.round(ext[axis] / SLAB), 1, Math.min(5, maxBoxes)),
+    step = ext[axis] / count,
+    leaves = [];
+  for (let s = 0; s < count; s++) {
+    const from = whole.min[axis] + s * step,
+      cut = cutPieces(pieces, axis, from, s === count - 1 ? whole.max[axis] : from + step);
+    if (cut.length) {
+      leaves.push({ pieces: cut, box: boundOf(cut) });
+    }
+  }
+  // The cut that saves the most volume goes first, until none saves enough or the boxes run out.
+  while (leaves.length < maxBoxes) {
+    let leaf = null;
+    for (const other of leaves) {
+      if (other.cut === undefined) other.cut = bestCut(other);
+      if (other.cut && (!leaf || other.cut.save > leaf.cut.save)) leaf = other;
+    }
+    if (!leaf) break;
+    leaves.splice(leaves.indexOf(leaf), 1, leaf.cut.a, leaf.cut.b);
+  }
+  return leaves.map((leaf) => leaf.box);
+}
 function slabBoxes(node) {
   const whole = meshBox(node);
   if (!whole) {
@@ -150,56 +303,8 @@ function slabBoxes(node) {
   if (cached) {
     return cached;
   }
-  const ext = [whole.max[0] - whole.min[0], whole.max[1] - whole.min[1], whole.max[2] - whole.min[2]],
-    axis = ext[0] >= ext[1] && ext[0] >= ext[2] ? 0 : ext[1] >= ext[2] ? 1 : 2,
-    count = clamp(Math.round(ext[axis] / SLAB), 1, 5);
-  let boxes = [whole];
-  if (count > 1) {
-    const step = ext[axis] / count,
-      slabs = [];
-    for (let i = 0; i < count; i++) {
-      slabs.push({ min: [1e9, 1e9, 1e9], max: [-1e9, -1e9, -1e9] });
-    }
-    let triangles = 0;
-    for (const meshInst of node.render.meshInstances) {
-      const mesh = meshInst.mesh;
-      if (!mesh || !mesh.getPositions) continue;
-      const pos = [],
-        idx = [];
-      try {
-        mesh.getPositions(pos);
-        mesh.getIndices(idx);
-      } catch (err) {
-        continue;
-      }
-      const n = idx.length || pos.length / 3;
-      for (let i = 0; i + 2 < n; i += 3) {
-        const a = (idx.length ? idx[i] : i) * 3,
-          b = (idx.length ? idx[i + 1] : i + 1) * 3,
-          c = (idx.length ? idx[i + 2] : i + 2) * 3,
-          lo = [Math.min(pos[a], pos[b], pos[c]), Math.min(pos[a + 1], pos[b + 1], pos[c + 1]), Math.min(pos[a + 2], pos[b + 2], pos[c + 2])],
-          hi = [Math.max(pos[a], pos[b], pos[c]), Math.max(pos[a + 1], pos[b + 1], pos[c + 1]), Math.max(pos[a + 2], pos[b + 2], pos[c + 2])],
-          first = clamp(Math.floor((lo[axis] - whole.min[axis]) / step), 0, count - 1),
-          last = clamp(Math.floor((hi[axis] - whole.min[axis]) / step), 0, count - 1);
-        triangles++;
-        for (let s = first; s <= last; s++) {
-          const slab = slabs[s],
-            from = whole.min[axis] + s * step,
-            to = from + step;
-          for (let k = 0; k < 3; k++) {
-            const kLo = k === axis ? Math.max(lo[k], from) : lo[k],
-              kHi = k === axis ? Math.min(hi[k], to) : hi[k];
-            if (kLo < slab.min[k]) slab.min[k] = kLo;
-            if (kHi > slab.max[k]) slab.max[k] = kHi;
-          }
-        }
-      }
-    }
-    const used = slabs.filter((slab) => slab.min[0] <= slab.max[0]);
-    if (triangles && used.length) {
-      boxes = used;
-    }
-  }
+  const fitted = fitBoxes(triBounds(nodeTris(node))),
+    boxes = fitted.length ? fitted : [whole];
   if (key) {
     slabCache.set(key, boxes);
   }
@@ -565,44 +670,70 @@ class Mobs {
       seenMats = /* @__PURE__ */ new Set(),
       overrides = def.hitBoxes || null,
       modelWorld = mob.model.getWorldTransform(),
-      boxOf = (node) => {
-        const own = overrides && overrides[node.name];
-        if (own) {
-          // Model space (scale 1) → node space.
-          _tmpMat.copy(node.getWorldTransform()).invert();
-          _tmpMat2.mul2(_tmpMat, modelWorld);
-          const min = [1e9, 1e9, 1e9],
-            max = [-1e9, -1e9, -1e9];
-          for (let c = 0; c < 8; c++) {
-            _tmpVec.set(c & 1 ? own[3] : own[0], c & 2 ? own[4] : own[1], c & 4 ? own[5] : own[2]);
-            _tmpMat2.transformPoint(_tmpVec, _tmpVec);
-            min[0] = Math.min(min[0], _tmpVec.x);
-            min[1] = Math.min(min[1], _tmpVec.y);
-            min[2] = Math.min(min[2], _tmpVec.z);
-            max[0] = Math.max(max[0], _tmpVec.x);
-            max[1] = Math.max(max[1], _tmpVec.y);
-            max[2] = Math.max(max[2], _tmpVec.z);
-          }
-          return [{ min: min, max: max }];
+      // A box given in model space (scale 1) as the node-space bounds of its corners.
+      toNode = (node, own) => {
+        _tmpMat.copy(node.getWorldTransform()).invert();
+        _tmpMat2.mul2(_tmpMat, modelWorld);
+        const min = [1e9, 1e9, 1e9],
+          max = [-1e9, -1e9, -1e9];
+        for (let c = 0; c < 8; c++) {
+          _tmpVec.set(c & 1 ? own[3] : own[0], c & 2 ? own[4] : own[1], c & 4 ? own[5] : own[2]);
+          _tmpMat2.transformPoint(_tmpVec, _tmpVec);
+          min[0] = Math.min(min[0], _tmpVec.x);
+          min[1] = Math.min(min[1], _tmpVec.y);
+          min[2] = Math.min(min[2], _tmpVec.z);
+          max[0] = Math.max(max[0], _tmpVec.x);
+          max[1] = Math.max(max[1], _tmpVec.y);
+          max[2] = Math.max(max[2], _tmpVec.z);
         }
-        return isMeshNode(node) ? slabBoxes(node) : [];
+        return { min: min, max: max };
       },
-      // One volume per slab of the node; the slabs share the node's cached inverse transform.
+      // The node's boxes with their kind: its fitted slabs, or its entry in MOBS[id].hitBoxes —
+      // [x0, y0, z0, x1, y1, z1] boxes of the node's own kind, and `{ clip: [...], kind, max }`:
+      // the node's triangles whose centre lies in `clip`, fitted as up to `max` boxes of `kind`
+      // (the Tusker's tusks). Model space, scale 1.
+      boxesOf = (node, kind) => {
+        const own = overrides && overrides[node.name];
+        if (!own) {
+          return (isMeshNode(node) ? slabBoxes(node) : []).map((box) => ({ box: box, kind: kind }));
+        }
+        const out = [];
+        for (const entry of typeof own[0] === 'number' ? [own] : own) {
+          if (Array.isArray(entry)) {
+            out.push({ box: toNode(node, entry), kind: kind });
+          } else if (entry && entry.clip && isMeshNode(node)) {
+            const clip = toNode(node, entry.clip),
+              inside = (tris, i) =>
+                pointBoxDist(
+                  [(tris[i] + tris[i + 3] + tris[i + 6]) / 3, (tris[i + 1] + tris[i + 4] + tris[i + 7]) / 3, (tris[i + 2] + tris[i + 5] + tris[i + 8]) / 3],
+                  clip.min,
+                  clip.max,
+                ) === 0;
+            for (const box of fitBoxes(triBounds(nodeTris(node), inside), entry.max || 0)) {
+              out.push({ box: box, kind: entry.kind || kind });
+            }
+          }
+        }
+        return out;
+      },
+      // One volume per box of the node; the boxes share the node's cached inverse transform.
       addVol = (node, kind) => {
         const cache = {
-          n: node,
-          inv: new Float32Array(16),
-          st: 0,
-        };
-        for (const box of boxOf(node)) {
+            n: node,
+            inv: new Float32Array(16),
+            st: 0,
+          },
+          added = boxesOf(node, kind);
+        for (const entry of added) {
           parts.vols.push({
             n: node,
-            kind: kind,
-            min: box.min,
-            max: box.max,
+            kind: entry.kind,
+            min: entry.box.min,
+            max: entry.box.max,
             c: cache,
           });
         }
+        return added;
       },
       makeZone = (node, key, kind) => {
         if (!isMeshNode(node)) {
@@ -659,7 +790,18 @@ class Mobs {
         parts.head = node;
         parts.headRest = node.getLocalEulerAngles().clone();
         parts.headZone = makeZone(node, 'head', 'head');
-        addVol(node, 'head');
+        const added = addVol(node, 'head');
+        if (parts.headZone && overrides && overrides.head) {
+          // The aim point and size of a head whose boxes are given: the head boxes, not the whole mesh.
+          const own = boundOf(added.filter((entry) => entry.kind === 'head').map((entry) => ({ lo: entry.box.min, hi: entry.box.max })));
+          if (own.min[0] <= own.max[0]) {
+            const zone = parts.headZone;
+            zone.min = own.min;
+            zone.max = own.max;
+            zone.c.set((own.min[0] + own.max[0]) / 2, (own.min[1] + own.max[1]) / 2, (own.min[2] + own.max[2]) / 2);
+            zone.r = ((own.max[0] - own.min[0] + own.max[1] - own.min[1] + own.max[2] - own.min[2]) / 6) * scale;
+          }
+        }
       } else if (nodeName === 'jaw') {
         parts.jaw = node;
         parts.jawRest = node.getLocalEulerAngles().clone();
@@ -870,7 +1012,7 @@ class Mobs {
   // sore lies within a small ring around the ray (sampled with 12 offset rays). A sore hidden
   // under the skin (the croc's mouth with the jaw shut) is not visible, so the snout over it
   // never counts.
-  _soreHit(mob, weak, inv, entered, pad, ox, oy, oz, dirX, dirY, dirZ, maxT) {
+  _soreHit(mob, weak, inv, entered, pad, ox, oy, oz, dirX, dirY, dirZ, maxT, firstT = 1 / 0) {
     const soreTris = nodeTris(weak.n),
       tSore = rayVsLocalTris(inv, soreTris, ox, oy, oz, dirX, dirY, dirZ, maxT);
     if (tSore >= 0 && this._openTo(entered, tSore, null, ox, oy, oz, dirX, dirY, dirZ)) {
@@ -878,6 +1020,26 @@ class Mobs {
     }
     const half = Math.min(weak.max[0] - weak.min[0], weak.max[1] - weak.min[1], weak.max[2] - weak.min[2]) * 0.5 * mob.sc,
       ring = clamp(weak.r - half, mob.def.boss ? SORE_SLACK_BOSS : SORE_SLACK, weak.r) + pad;
+    // The ring only forgives a near miss beside the sore: the sore must lie about as deep as the
+    // surface the shot itself lands on. A sore on the far side, seen under the belly or through a
+    // gap by a ring sample, never counts from the near side.
+    let surfT = 1 / 0;
+    const seen = this._seenNodes || (this._seenNodes = new Set());
+    seen.clear();
+    for (let i = 0; i < entered.length; i += 2) {
+      const vol = entered[i];
+      if (seen.has(vol.n)) continue;
+      seen.add(vol.n);
+      const t = rayVsLocalTris(this._inv(vol.c), nodeTris(vol.n), ox, oy, oz, dirX, dirY, dirZ, Math.min(maxT, surfT));
+      if (t >= 0) surfT = t;
+    }
+    for (const plate of mob.parts.armor) {
+      if (!plate.alive) continue;
+      const t = rayVsLocalTris(this._inv(plate), nodeTris(plate.n), ox, oy, oz, dirX, dirY, dirZ, Math.min(maxT, surfT));
+      if (t >= 0) surfT = t;
+    }
+    // A shot that meets nothing drawn: the first box it enters stands in for the surface.
+    maxT = Math.min(maxT, (surfT < 1 / 0 ? surfT : firstT) + SORE_DEPTH + ring);
     // Two axes across the ray.
     let ax = -dirZ,
       ay = 0,
@@ -930,6 +1092,32 @@ class Mobs {
     }
     return true;
   }
+  // Where the ray first meets the drawn surface of a head node (head, jaw) inside one of its head
+  // boxes, behind the first box entered; -1 if it does not.
+  _headSurface(parts, entered, firstT, ox, oy, oz, dirX, dirY, dirZ, maxT) {
+    const tested = this._headNodes || (this._headNodes = new Set());
+    tested.clear();
+    let best = -1;
+    for (let i = 0; i < entered.length; i += 2) {
+      const vol = entered[i];
+      if (vol.kind !== 'head' || entered[i + 1] > firstT + OPEN_DEPTH || tested.has(vol.n)) continue;
+      tested.add(vol.n);
+      const inv = this._inv(vol.c),
+        t = rayVsLocalTris(inv, nodeTris(vol.n), ox, oy, oz, dirX, dirY, dirZ, best >= 0 ? best : maxT);
+      if (t < 0) continue;
+      const px = ox + dirX * t,
+        py = oy + dirY * t,
+        pz = oz + dirZ * t,
+        local = [inv[0] * px + inv[4] * py + inv[8] * pz + inv[12], inv[1] * px + inv[5] * py + inv[9] * pz + inv[13], inv[2] * px + inv[6] * py + inv[10] * pz + inv[14]];
+      for (const other of parts.vols) {
+        if (other.n === vol.n && other.kind === 'head' && pointBoxDist(local, other.min, other.max) < 0.01) {
+          best = t;
+          break;
+        }
+      }
+    }
+    return best;
+  }
   // First beast along a ray, with the zone it was hit in. Returns the shared `_hit` or null.
   rayHit(ox, oy, oz, dirX, dirY, dirZ, maxDist, pad = 0, skip = null) {
     let hit = this._hit,
@@ -958,6 +1146,17 @@ class Mobs {
         }
       }
       let specT = 1 / 0;
+      // A head drawn behind the air of a body box still takes the shot: the ray meets the head's
+      // own surface, inside a head box, with nothing drawn more than HEAD_TOL in front of it (a
+      // neck or shoulder slab around the head in profile, the Blight Bear's mane over its skull).
+      if (zone !== 'head' && parts.headZone) {
+        const headT = this._headSurface(parts, entered, firstT, ox, oy, oz, dirX, dirY, dirZ, bestT);
+        if (headT >= 0 && this._openTo(entered, headT - HEAD_TOL, null, ox, oy, oz, dirX, dirY, dirZ)) {
+          specT = headT;
+          zone = 'head';
+          part = parts.headZone;
+        }
+      }
       for (const plate of parts.armor) {
         if (!plate.alive) continue;
         const vol = plate,
@@ -987,7 +1186,7 @@ class Mobs {
         if (
           cover
             ? t < firstT + OPEN_DEPTH && this._openTo(entered, t, cover, ox, oy, oz, dirX, dirY, dirZ)
-            : t < firstT + OPEN_DEPTH && this._soreHit(mob, weak, inv, entered, pad, ox, oy, oz, dirX, dirY, dirZ, bestT)
+            : t < firstT + OPEN_DEPTH && this._soreHit(mob, weak, inv, entered, pad, ox, oy, oz, dirX, dirY, dirZ, bestT, firstT)
         ) {
           specT = t;
           zone = 'weak';

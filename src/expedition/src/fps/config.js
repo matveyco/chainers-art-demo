@@ -802,6 +802,21 @@ var MOBS = {
     shard: [3, 4],
     cost: 60,
     boss: true,
+    // The head node carries the tusks: only the skull, snout and crown count as head; the tusks
+    // (outside the cheeks, and their roots under them) are body boxes that hug them, so the air
+    // beside and between them is nothing (model space, scale 1; mobs.js, "Hit volumes").
+    hitBoxes: {
+      head: [
+        [-0.78, 1.1, 0.8, 0.78, 2.25, 1.6],
+        [-0.5, 0.86, 0.8, 0.5, 1.1, 1.6],
+        [-0.6, 0.86, 1.6, 0.6, 2.25, 2.4],
+        [-0.92, 2.2, 0.8, 0.92, 2.66, 1.5],
+        { clip: [0.8, 0.5, 0.5, 1.6, 2.7, 3], kind: 'body', max: 6 },
+        { clip: [-1.6, 0.5, 0.5, -0.8, 2.7, 3], kind: 'body', max: 6 },
+        { clip: [0.45, 0.5, 1.62, 0.8, 1.25, 3], kind: 'body', max: 3 },
+        { clip: [-0.8, 0.5, 1.62, -0.45, 1.25, 3], kind: 'body', max: 3 },
+      ],
+    },
     attacks: [
       {
         kind: 'charge',
