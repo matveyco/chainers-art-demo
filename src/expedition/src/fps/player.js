@@ -339,7 +339,8 @@ class PlayerController {
     } else {
       wishX = wishZ = wishLen = 0;
     }
-    const wantSprint = control && input.down.sprint && moveF > 0 && !this.crouching && this.ads < 0.3;
+    // the weapon code sets blockSprint while firing, reloading or aiming (arsenal.js)
+    const wantSprint = control && input.down.sprint && moveF > 0 && !this.crouching && this.ads < 0.3 && !this.blockSprint;
     this.sprinting = wantSprint && this.onGround && wishLen > 0;
     const hSpeed = Math.hypot(this.vel.x, this.vel.z);
     this.slideCool -= h;
