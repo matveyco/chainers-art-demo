@@ -1300,14 +1300,16 @@ var HIT_ZONES = {
   weakMin: 0.25,
   weakMinBoss: 0.4,
 };
+// look: the land's light in data/seasons.js (sun, sky, fog colour, ambient, grade). fog: its fog range in metres,
+// start to end (the outpost's is in its look, `autumn`).
 var ZONES = {
   woods: {
     name: 'Amber Woods',
     blurb: 'Old maples and older beasts',
-    look: 'autumn',
+    look: 'amber',
     icon: 'ui_season_autumn',
     tier: 1,
-    fog: [34, 215],
+    fog: [16, 150],
     trees: 1,
     water: 0.012,
     boss: 'tusker',
@@ -1327,10 +1329,10 @@ var ZONES = {
   marsh: {
     name: 'Greenmarsh',
     blurb: 'Still water, things under it',
-    look: 'summer',
+    look: 'greenmarsh',
     icon: 'ui_season_summer',
     tier: 2,
-    fog: [22, 150],
+    fog: [12, 100],
     trees: 0.7,
     water: 0.16,
     boss: 'snapper',
@@ -1352,10 +1354,10 @@ var ZONES = {
   shard: {
     name: 'Shardfall',
     blurb: 'Where the crystal came down',
-    look: 'winter',
+    look: 'shardfall',
     icon: 'ui_season_winter',
     tier: 3,
-    fog: [26, 170],
+    fog: [14, 128],
     trees: 0.55,
     water: 0.02,
     boss: 'golem',

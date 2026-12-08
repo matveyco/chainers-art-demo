@@ -152,6 +152,9 @@ var SEASONS = {
     ambient: [0.5, 0.42, 0.4],
     sky: ['#6f9cc4', '#a9c6da', '#f1dcba', '#f6d3a4', '#eebd8c', '#d9a070'],
     cloud: ['#fff4e4', '#ffe6c8', '#ffe9d2', '#f6cfa6'],
+    // The outpost's fog range, as it always was (the level builds the outpost with the woods' fog, now a closer
+    // haze). A look without one keeps the level's ZONES[zone].fog.
+    fog: [34, 215],
     ground: {
       dirt: 'dirt',
       floor: 'floor',
@@ -275,6 +278,108 @@ var SNOW = {
   color: '#dcdde2',
   shade: '#c6c9d8',
 };
+// The camera grade every look starts from: the Homestead evening the outpost keeps, untouched.
+//   bloom: [intensity 0-0.1, threshold in linear HDR (0 lets everything glow a little; higher, only the bright)]
+//   vignette: [intensity, inner, outer] and vignetteColor (what the corners fall to)
+//   exposure and tint: before tone mapping (white balance)
+//   after tone mapping, as a colour table: contrast (an S-curve around mid grey, 0 = none, 0.3 = strong),
+//   saturation (1 = as is), shadows and highlights (rgb offsets that lean the darks and the lights towards a colour)
+var GRADE = {
+  bloom: [0.045, 0],
+  vignette: [0.42, 0.42, 1.05],
+  vignetteColor: [0, 0, 0],
+  exposure: 1,
+  tint: [1, 1, 1],
+  contrast: 0,
+  saturation: 1,
+  shadows: [0, 0, 0],
+  highlights: [0, 0, 0],
+};
+// The three lands of the first-person game. Each starts from the season it shares ground, leaves and litter with,
+// and gets its own light: out there it is never the outpost's warm evening. Only the look changes here (sun, sky,
+// fog colour, ambient, grade, snow and water tints; the fog range is ZONES[zone].fog in fps/config.js); the
+// outpost keeps `autumn` as it is.
+var land = (base, look) => ({
+  ...SEASONS[base],
+  fog: null,
+  ...look,
+  sun: { ...SEASONS[base].sun, ...look.sun },
+  grade: { ...GRADE, ...look.grade },
+});
+// Late afternoon: a low amber sun rakes across the woods and leaves long blue-brown shadows; the far woods drown
+// in a dusty amber haze, so whatever stands between you and it is a dark shape.
+SEASONS.amber = land('autumn', {
+  name: 'Amber Woods',
+  // (a redder or stronger sun clips the orange leaves to salmon pink through the tone mapper)
+  sun: { color: [1, 0.85, 0.62], intensity: 1.55, pitch: 30, yaw: 236, shadow: 0.88 },
+  ambient: [0.3, 0.29, 0.37],
+  sky: ['#4f6888', '#8f939a', '#d2a26c', '#c48d56', '#9a6a40', '#6c472c'],
+  cloud: ['#f3d2a8', '#e8b47c', '#d99e6a', '#b87a4e'],
+  grade: {
+    bloom: [0.05, 0.6],
+    vignette: [0.55, 0.34, 1.0],
+    vignetteColor: [0.05, 0.04, 0.07],
+    exposure: 1.02,
+    // (white balance only takes blue out: less green turns the orange leaves red)
+    tint: [1, 1, 0.96],
+    contrast: 0.22,
+    saturation: 0.92,
+    shadows: [-0.01, 0, 0.035],
+    highlights: [0.02, 0.015, -0.015],
+  },
+  // the woods' rare pools: brown-green under the trees, not the bright blue of the outpost
+  waterTint: '#9a917a',
+  wind: 1.4,
+});
+// Overcast green-grey: the sun is a smear behind cloud, shadows are soft, the fog sits low and close and the
+// water is cold and dark.
+SEASONS.greenmarsh = land('summer', {
+  name: 'Greenmarsh',
+  sun: { color: [0.82, 0.9, 0.86], intensity: 1.2, pitch: 62, yaw: 200, shadow: 0.45 },
+  ambient: [0.38, 0.44, 0.42],
+  sky: ['#5f6d6c', '#87938d', '#9ba896', '#8f9b88', '#6f7b69', '#4b5547'],
+  cloud: ['#b9c2bb', '#a7b1a8', '#9aa59b', '#848f84'],
+  grade: {
+    bloom: [0.04, 0.5],
+    vignette: [0.5, 0.36, 1.0],
+    vignetteColor: [0.03, 0.05, 0.04],
+    exposure: 1,
+    tint: [0.96, 1, 0.98],
+    contrast: 0.2,
+    // (any greyer and the green crabs and the croc sink into the green-grey ground)
+    saturation: 0.8,
+    shadows: [-0.01, 0.012, 0.01],
+    highlights: [0, 0.005, 0.005],
+  },
+  // multiplies the water texture: the bright blue goes cold, dark slate-green
+  waterTint: '#5a7258',
+  weather: 'murk',
+  wind: 0.25,
+});
+// Cold blue dusk: the sun is down to the treeline and the colour has gone out of the snow; the crystals are the
+// brightest thing left and bloom teal.
+SEASONS.shardfall = land('winter', {
+  name: 'Shardfall',
+  sun: { color: [0.66, 0.76, 1], intensity: 1.1, pitch: 17, yaw: 250, shadow: 0.72 },
+  ambient: [0.27, 0.31, 0.46],
+  sky: ['#1f283c', '#3b4a68', '#6a7b98', '#6f7b97', '#4a536e', '#2a2f44'],
+  cloud: ['#7c88aa', '#6a7698', '#5d6888', '#4a5372'],
+  grade: {
+    bloom: [0.085, 0.45],
+    vignette: [0.6, 0.3, 0.98],
+    vignetteColor: [0.01, 0.03, 0.09],
+    exposure: 1.06,
+    tint: [0.94, 0.98, 1.05],
+    contrast: 0.2,
+    saturation: 0.94,
+    shadows: [-0.01, 0.005, 0.04],
+    highlights: [-0.01, 0.01, 0.02],
+  },
+  snowColor: '#b7bfd2',
+  snowShade: '#949db7',
+  weather: 'dusksnow',
+  wind: 0.8,
+});
 var WEATHER_KINDS = {
   petals: {
     count: 40,
@@ -297,6 +402,18 @@ var WEATHER_KINDS = {
     glow: 1.8,
     low: true,
   },
+  // Greenmarsh: pale specks of marsh gas drifting low, barely lit; not fireflies.
+  murk: {
+    count: 34,
+    colors: ['#b8c2a4', '#9fae94', '#c9cfb4'],
+    size: [0.08, 0.14],
+    flat: false,
+    fall: [-0.08, 0.08],
+    drift: 0.3,
+    spin: 0,
+    glow: 0.35,
+    low: true,
+  },
   leaves: {
     count: 40,
     colors: ['#d5761a', '#dfa126', '#b85c14', '#c8321c'],
@@ -317,5 +434,16 @@ var WEATHER_KINDS = {
     spin: 0,
     glow: 0.45,
   },
+  // Shardfall at dusk: the same snow, lit by nothing but the sky (white glowing flakes read as stars there).
+  dusksnow: {
+    count: 120,
+    colors: ['#b9c3da', '#a6b1cc'],
+    size: [0.12, 0.22],
+    flat: false,
+    fall: [1.2, 2.2],
+    drift: 0.6,
+    spin: 0,
+    glow: 0.12,
+  },
 };
-export { SNOW, WEATHER_KINDS, DEFAULT_SEASON, SEASONS };
+export { SNOW, GRADE, WEATHER_KINDS, DEFAULT_SEASON, SEASONS };

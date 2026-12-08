@@ -1233,9 +1233,7 @@ class Run {
     this._place(pack, lane.x, lane.z, Math.min(7, 2 + pack.length * 0.7), Math.cos(lane.angle), -Math.sin(lane.angle));
     game.sfx.at('howl', lane.x, lane.z, 1, 120);
     game.fx.later(0.35, () => game.sfx.at('howl', lane.x, lane.z, 0.8, 120));
-    game.sfx.play('warn', {
-      vol: 0.5,
-    });
+    game.sfx.play('horde');
     game.fx.burst('dust', lane.x, game.level.heightAt(lane.x, lane.z) + 0.3, lane.z, 24, 2.2, {
       radius: 5,
     });

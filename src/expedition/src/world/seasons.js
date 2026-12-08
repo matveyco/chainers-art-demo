@@ -1,5 +1,5 @@
 import { pc, ent } from './engine.js';
-import { SNOW, WEATHER_KINDS, DEFAULT_SEASON, SEASONS } from '../data/seasons.js';
+import { SNOW, GRADE, WEATHER_KINDS, DEFAULT_SEASON, SEASONS } from '../data/seasons.js';
 var DUR = 2.8;
 var SEAM = 0.2;
 var FAMILIES = ['russet', 'orange', 'gold', 'green'];
@@ -121,6 +121,8 @@ uniform vec3 material_diffuse;
 uniform float uSnow;
 uniform vec3 uSnowCol;
 uniform vec3 uSnowShade;
+uniform vec3 uSnowEye;
+uniform float uViewModel;
 float seasonHash(vec3 p) {
 	p = fract(p * vec3(0.1031, 0.1030, 0.0973));
 	p += dot(p, p.yxz + 33.33);
@@ -141,7 +143,9 @@ void getAlbedo() {${ALBEDO}
 		vec3 cell = floor(vPositionW * 16.0 + dVertexNormalW * 0.5);
 		float n = seasonHash(cell);
 		float drift = seasonDrift(cell / 16.0 * 1.1 + 3.7);
-		float cover = uSnow * smoothstep(0.34, 0.66, dVertexNormalW.y);
+		// no snow on the first-person hands and gun, which share these materials: their mesh instances say
+		// uViewModel = 1 (FpsEngine.toViewLayer); a small sphere round the camera catches any that do not
+		float cover = uSnow * smoothstep(0.34, 0.66, dVertexNormalW.y) * (1.0 - uViewModel) * step(0.5, distance(vPositionW, uSnowEye));
 		float m = step(n * 0.4 + drift * 0.6, cover * 1.25 - 0.12);
 		float n2 = seasonHash(floor(vPositionW * 5.0) + 7.0);
 		dAlbedo = mix(dAlbedo, mix(uSnowShade, uSnowCol, step(0.2, n2 * 0.55 + n * 0.45)), m);
@@ -331,6 +335,7 @@ class SeasonController {
     this.weather = new WeatherParticles(engine);
     this.weather.set(this.to.weather, this.to.wind);
     this._apply(this.cur);
+    this._set('uSnowEye', [0, -1e5, 0]);
     engine.onUpdate((dt, t) => this._update(dt, t));
   }
   get def() {
@@ -362,17 +367,35 @@ class SeasonController {
     this._apply(this.cur);
   }
   _state(d) {
-    const L = d.leaf;
+    const L = d.leaf,
+      G = d.grade || GRADE;
     return {
       sun: d.sun.color.slice(),
       sunI: d.sun.intensity,
       pitch: d.sun.pitch,
+      yaw: d.sun.yaw ?? 215,
       shadow: d.sun.shadow,
       amb: d.ambient.slice(),
       sky: d.sky.flatMap(hexToRgb01),
       cloud: d.cloud.flatMap(hexToRgb01),
       tuft: d.tuft.flatMap(hexToRgb01),
       snow: d.snow,
+      snowCol: lin(d.snowColor || SNOW.color),
+      snowShade: lin(d.snowShade || SNOW.shade),
+      water: hexToRgb01(d.waterTint || '#ffffff'),
+      fog: d.fog ? d.fog.slice() : null,
+      // the camera grade, flat (see FpsEngine.setGrade for the order)
+      grade: [
+        ...G.bloom,
+        ...G.vignette,
+        ...G.vignetteColor,
+        G.exposure,
+        ...G.tint,
+        G.contrast,
+        G.saturation,
+        ...G.shadows,
+        ...G.highlights,
+      ],
       leafSnow: (L && L.snow) || 0,
       leafK: L ? 1 : 0,
       glow: L ? L.glow : 1,
@@ -386,7 +409,13 @@ class SeasonController {
       sun: mixN(a.sun, b.sun, e),
       sunI: lerp2(a.sunI, b.sunI, e),
       pitch: lerp2(a.pitch, b.pitch, e),
+      yaw: lerp2(a.yaw, b.yaw, e),
       shadow: lerp2(a.shadow, b.shadow, e),
+      snowCol: mixN(a.snowCol, b.snowCol, e),
+      snowShade: mixN(a.snowShade, b.snowShade, e),
+      water: mixN(a.water, b.water, e),
+      fog: a.fog && b.fog ? mixN(a.fog, b.fog, e) : b.fog,
+      grade: mixN(a.grade, b.grade, e),
       amb: mixN(a.amb, b.amb, e),
       sky: mixN(a.sky, b.sky, e),
       cloud: mixN(a.cloud, b.cloud, e),
@@ -421,16 +450,33 @@ class SeasonController {
     sun.color = this._col.set(s.sun[0], s.sun[1], s.sun[2]);
     sun.intensity = s.sunI;
     sun.shadowIntensity = s.shadow;
-    eng.sun.setEulerAngles(s.pitch, 215, 0);
+    eng.sun.setEulerAngles(s.pitch, s.yaw, 0);
     eng.app.scene.ambientLight.set(s.amb[0], s.amb[1], s.amb[2]);
     eng.setSky(s.sky);
     if (eng.skyline) {
       eng.skyline.tint(s.cloud);
     }
+    // First-person only: the fog range and the camera grade belong to the look (Homestead's engine has neither hook).
+    if ('lookFog' in eng) {
+      eng.lookFog = s.fog;
+    }
+    if (eng.setGrade) {
+      eng.setGrade(s.grade);
+    }
+    if (eng.setViewFill) {
+      this._viewFill(s);
+    }
+    for (const isl of eng.islands) {
+      const w = isl.mats && isl.mats.water;
+      if (w) {
+        w.diffuse.set(s.water[0], s.water[1], s.water[2]);
+        w.update();
+      }
+    }
     this._set('uSnow', s.snow);
     this._set('uLeafSnow', s.leafSnow);
-    this._set('uSnowCol', this._snowCol || (this._snowCol = lin(SNOW.color)));
-    this._set('uSnowShade', this._snowShade || (this._snowShade = lin(SNOW.shade)));
+    this._set('uSnowCol', s.snowCol);
+    this._set('uSnowShade', s.snowShade);
     this._set('uLeafK', s.ramp ? s.leafK : 0);
     this._set('uLeafMatte', s.ramp ? s.leafK : 0);
     this._set('uLeafGlow', s.glow);
@@ -443,6 +489,19 @@ class SeasonController {
       m.diffuse.set(s.tuft[i * 3], s.tuft[i * 3 + 1], s.tuft[i * 3 + 2]);
       m.update();
     }
+  }
+  // The first-person gun and hands get back the light a look takes away from the outpost's evening (`autumn`):
+  // the sun's and the ambient's loss in brightness, as a fill from in front tinted a quarter towards the sun.
+  _viewFill(s) {
+    const ref = this._fillRef || (this._fillRef = this._state(SEASONS.autumn)),
+      luma = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2],
+      lost = Math.max(0, luma(ref.sun) * ref.sunI - luma(s.sun) * s.sunI) * 0.7 + Math.max(0, luma(ref.amb) - luma(s.amb)) * 2.5,
+      peak = Math.max(s.sun[0], s.sun[1], s.sun[2]) || 1,
+      col = this._fillCol || (this._fillCol = [1, 1, 1]);
+    for (let i = 0; i < 3; i++) {
+      col[i] = [1, 0.95, 0.88][i] * 0.75 + (s.sun[i] / peak) * 0.25;
+    }
+    this.engine.setViewFill(Math.min(1.2, lost), col);
   }
   _adopt(m) {
     const n = m.name || '',
@@ -462,6 +521,8 @@ class SeasonController {
       }
       {
         chunks.set('diffusePS', SNOW_DIFFUSE);
+        // the world's default; the view layer's mesh instances override it with 1
+        m.setParameter('uViewModel', 0);
         const hex = /^flat_(#[0-9a-f]{6})_/.exec(n);
         if (hex && hex[1] in TUFT) {
           const i = TUFT[hex[1]],
@@ -498,6 +559,10 @@ class SeasonController {
   _update(dt, t) {
     if (this._jobs.length) {
       this._jobs.shift()();
+    }
+    if (this.cur.snow > 0.002) {
+      const eye = this.engine.camera.getPosition();
+      this._set('uSnowEye', [eye.x, eye.y, eye.z]);
     }
     if (
       this.p < 1 &&
