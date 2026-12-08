@@ -57,6 +57,7 @@ var PARTICLE_KINDS = {
     out: 0.85,
     long: [1, 1, 2.3],
     spin: 900,
+    tink: true,
   },
   dirt: {
     colors: ['#8a6a44', '#a07a4c', '#6e5438', '#b08f5e'],
@@ -365,6 +366,298 @@ function hexToRgb(hex) {
 var ONE = [1, 1, 1];
 var EMPTY_OPTS = {};
 var NOOP = () => {};
+
+// Bullet holes, splats and scorches that stay on terrain and fixed solids. A ring buffer of slots: the oldest mark
+// is overwritten. Until the decal atlas exists every mark is a few flat voxel boxes (the particle style); once
+// `textures/decals.png` is in the manifest, `setAtlas` switches every mark to one textured quad.
+var DECAL_SLOTS = 256;
+var DECAL_BOXES = 4; // boxes per mark in box mode
+var DECAL_STRIDE = 7; // floats per vertex: position 3, normal 1 (packed), uv 2, colour 1 (packed)
+var HOLE_LOOK = {
+  wood: ['#3a2414', '#c8935a'],
+  stone: ['#34363d', '#b4b7bf'],
+  metal: ['#2a2c30', '#9aa1a8'],
+  ground: ['#3b2b1c', '#7a5e3e'],
+};
+// Atlas layout: 4 × 4 cells, row-major from the top left.
+var DECAL_CELLS = {
+  hole_wood: [0],
+  hole_stone: [1],
+  hole_metal: [2],
+  hole_ground: [3],
+  splat: [4, 5, 6],
+  scorch: [7],
+};
+class DecalLayer {
+  constructor(engine) {
+    this.engine = engine;
+    this.marks = [];
+    this.next = 0;
+    this.atlas = null;
+    this.checked = false;
+    const device = engine.app.graphicsDevice,
+      quads = DECAL_SLOTS * DECAL_BOXES * 6;
+    this.format = new pc.VertexFormat(device, [
+      { semantic: pc.SEMANTIC_POSITION, components: 3, type: pc.TYPE_FLOAT32 },
+      { semantic: pc.SEMANTIC_NORMAL, components: 4, type: pc.TYPE_INT8, normalize: true },
+      { semantic: pc.SEMANTIC_TEXCOORD0, components: 2, type: pc.TYPE_FLOAT32 },
+      { semantic: pc.SEMANTIC_COLOR, components: 4, type: pc.TYPE_UINT8, normalize: true },
+    ]);
+    this.vb = new pc.VertexBuffer(device, this.format, quads * 4, { usage: pc.BUFFER_DYNAMIC });
+    const indices = new Uint16Array(quads * 6);
+    for (let q = 0, c = 0; q < quads; q++) {
+      const b = q * 4;
+      indices.set([b, b + 1, b + 2, b, b + 2, b + 3], c);
+      c += 6;
+    }
+    this.ib = new pc.IndexBuffer(device, pc.INDEXFORMAT_UINT16, indices.length, pc.BUFFER_STATIC, indices.buffer);
+    const storage = this.vb.lock();
+    this._f32 = new Float32Array(storage);
+    this._u32 = new Uint32Array(storage);
+    this._f32.fill(0);
+    this.vb.unlock();
+    this.material = this._boxMaterial();
+    const mesh = new pc.Mesh(device);
+    mesh.vertexBuffer = this.vb;
+    mesh.indexBuffer[0] = this.ib;
+    mesh.primitive[0] = { type: pc.PRIMITIVE_TRIANGLES, base: 0, count: 0, indexed: true };
+    mesh.aabb = new pc.BoundingBox(new pc.Vec3(0, 0, 0), new pc.Vec3(1e5, 1e5, 1e5));
+    this.root = ent('decals');
+    this.mi = new pc.MeshInstance(mesh, this.material, this.root);
+    this.mi.cull = false;
+    this.mi.castShadows = false;
+    this.mi.receiveShadows = true;
+    this.mi.visible = false;
+    this.root.addComponent('render', { type: 'asset', meshInstances: [this.mi], castShadows: false });
+    engine.app.root.addChild(this.root);
+  }
+  _boxMaterial() {
+    const m = new pc.StandardMaterial();
+    m.name = 'decal_box';
+    m.diffuse = new pc.Color(1, 1, 1);
+    m.diffuseVertexColor = true;
+    m.diffuseVertexColorChannel = 'rgb';
+    m.vertexColorGamma = true;
+    m.gloss = 0.08;
+    m.useMetalness = true;
+    m.metalness = 0;
+    m.cull = pc.CULLFACE_NONE;
+    m.update();
+    return m;
+  }
+  // Switch to the painted atlas (4 × 4 cells, see DECAL_CELLS): one alpha-tested quad per mark.
+  setAtlas(texture) {
+    if (!texture) return;
+    texture.addressU = pc.ADDRESS_CLAMP_TO_EDGE;
+    texture.addressV = pc.ADDRESS_CLAMP_TO_EDGE;
+    const m = new pc.StandardMaterial();
+    m.name = 'decal_atlas';
+    m.diffuse = new pc.Color(1, 1, 1);
+    m.diffuseMap = texture;
+    m.diffuseVertexColor = true;
+    m.diffuseVertexColorChannel = 'rgb';
+    m.vertexColorGamma = true;
+    m.opacityMap = texture;
+    m.opacityMapChannel = 'a';
+    m.alphaTest = 0.5;
+    m.gloss = 0.1;
+    m.useMetalness = true;
+    m.metalness = 0;
+    m.cull = pc.CULLFACE_NONE;
+    m.update();
+    this.atlas = texture;
+    this.material = m;
+    this.mi.material = m;
+    this._f32.fill(0);
+    this.marks.forEach((mark, slot) => this._write(slot, mark));
+    this._upload(0, DECAL_SLOTS);
+  }
+  get quadsPerMark() {
+    return this.atlas ? 1 : DECAL_BOXES * 6;
+  }
+  add(kind, x, y, z, nx, ny, nz, size, extra) {
+    if (!this.checked) {
+      this.checked = true;
+      const tex = this.engine.tex && this.engine.tex('decals');
+      if (tex) this.setAtlas(tex);
+    }
+    const len = Math.hypot(nx, ny, nz) || 1;
+    nx /= len;
+    ny /= len;
+    nz /= len;
+    // A tangent frame on the surface, turned at random around the normal.
+    let tx = Math.abs(ny) < 0.95 ? -nz : 1,
+      ty = 0,
+      tz = Math.abs(ny) < 0.95 ? nx : 0;
+    const tl = Math.hypot(tx, ty, tz) || 1;
+    tx /= tl;
+    tz /= tl;
+    const bx = ny * tz - nz * ty,
+      by = nz * tx - nx * tz,
+      bz = nx * ty - ny * tx,
+      a = Math.random() * Math.PI * 2,
+      ca = Math.cos(a),
+      sa = Math.sin(a),
+      mark = {
+        kind,
+        x: x + nx * 0.008,
+        y: y + ny * 0.008,
+        z: z + nz * 0.008,
+        n: [nx, ny, nz],
+        u: [tx * ca + bx * sa, ty * ca + by * sa, tz * ca + bz * sa],
+        v: [bx * ca - tx * sa, by * ca - ty * sa, bz * ca - tz * sa],
+        size,
+        extra,
+        seed: Math.random(),
+      };
+    const slot = this.next;
+    this.next = (this.next + 1) % DECAL_SLOTS;
+    this.marks[slot] = mark;
+    this._write(slot, mark);
+    this._upload(slot, 1);
+    this.mi.mesh.primitive[0].count = this.marks.length * this.quadsPerMark * 6;
+    this.mi.visible = true;
+  }
+  clear() {
+    this.marks.length = 0;
+    this.next = 0;
+    this.mi.visible = false;
+    this.mi.mesh.primitive[0].count = 0;
+  }
+  _upload(slot, count) {
+    const bytes = this.format.size * 4 * this.quadsPerMark;
+    this.vb.unlock(slot * bytes, count * bytes);
+  }
+  _colors(mark) {
+    if (mark.kind === 'hole') {
+      return HOLE_LOOK[mark.extra] || HOLE_LOOK.ground;
+    }
+    if (mark.kind === 'scorch') {
+      return ['#1d1a17', '#2e2925'];
+    }
+    // Splats: the beast's own colours, darkened, as if wet.
+    const cols = mark.extra && mark.extra.length ? mark.extra : ['#5b3a2a'];
+    return [cols[(mark.seed * 7) % cols.length | 0], cols[(mark.seed * 13) % cols.length | 0]].map((hex) => {
+      const rgb = hexToRgb(hex);
+      return [rgb[0] * 0.5, rgb[1] * 0.42, rgb[2] * 0.42];
+    });
+  }
+  _write(slot, mark) {
+    const per = this.quadsPerMark,
+      base = slot * per,
+      cols = this._colors(mark).map((c) => (typeof c === 'string' ? hexToRgb(c) : c));
+    let quad = base;
+    const s = mark.size;
+    if (this.atlas) {
+      const cells = DECAL_CELLS[mark.kind === 'hole' ? 'hole_' + (mark.extra || 'ground') : mark.kind] || DECAL_CELLS.hole_ground,
+        cell = cells[(mark.seed * cells.length) | 0],
+        tint = mark.kind === 'splat' ? cols[0].map((c) => Math.min(255, c * 1.8)) : [255, 255, 255];
+      this._quad(quad, mark, 0, 0, s * (mark.kind === 'splat' ? 1.6 : 1.3), s * (mark.kind === 'splat' ? 1.6 : 1.3), cell, tint);
+      return;
+    }
+    // Box mode: a dark core and a few lighter chips (holes), or a cluster of flat blobs (splats, scorch).
+    const pieces = [];
+    if (mark.kind === 'hole') {
+      pieces.push([0, 0, s, s, 0]);
+      for (let i = 0; i < 3; i++) {
+        const ang = mark.seed * 6.283 + i * 2.1,
+          r = s * 0.62;
+        pieces.push([Math.cos(ang) * r, Math.sin(ang) * r, s * 0.32, s * 0.22, 1]);
+      }
+    } else {
+      for (let i = 0; i < DECAL_BOXES; i++) {
+        const ang = mark.seed * 6.283 + i * 1.9,
+          r = i === 0 ? 0 : s * (0.35 + ((mark.seed * (i + 3) * 17) % 1) * 0.35),
+          k = i === 0 ? 1 : 0.38 + ((mark.seed * (i + 5) * 11) % 1) * 0.3;
+        pieces.push([Math.cos(ang) * r, Math.sin(ang) * r, s * k, s * k * 0.75, i === 0 ? 0 : 1]);
+      }
+    }
+    for (let i = 0; i < DECAL_BOXES; i++) {
+      const p = pieces[i];
+      if (!p) {
+        for (let f = 0; f < 6; f++) this._quad(quad++, mark, 0, 0, 0, 0, -1, cols[0]);
+        continue;
+      }
+      this._box(quad, mark, p[0], p[1], p[2], p[3], cols[p[4]] || cols[0]);
+      quad += 6;
+    }
+  }
+  // One flat box (6 quads) on the surface: half sizes hu × hv, 4 mm thick.
+  _box(quad, mark, ou, ov, su, sv, rgb) {
+    const [ux, uy, uz] = mark.u,
+      [vx, vy, vz] = mark.v,
+      [nx, ny, nz] = mark.n,
+      hu = su / 2,
+      hv = sv / 2,
+      hn = 0.002,
+      cx = mark.x + ux * ou + vx * ov,
+      cy = mark.y + uy * ou + vy * ov,
+      cz = mark.z + uz * ou + vz * ov,
+      axes = [
+        [ux * hu, uy * hu, uz * hu],
+        [vx * hv, vy * hv, vz * hv],
+        [nx * hn, ny * hn, nz * hn],
+      ],
+      units = [mark.u, mark.v, mark.n];
+    for (let face = 0; face < 6; face++) {
+      const fd = FACES[face],
+        a = axes[fd[0]],
+        sign = fd[1],
+        t1 = axes[fd[2]],
+        t2 = axes[fd[3]],
+        unit = units[fd[0]];
+      this._corners(quad + face, cx + a[0] * sign, cy + a[1] * sign, cz + a[2] * sign, t1, t2, [unit[0] * sign, unit[1] * sign, unit[2] * sign], 0, 0, 1, 1, rgb);
+    }
+  }
+  _quad(quad, mark, ou, ov, su, sv, cell, rgb) {
+    if (cell < 0) {
+      this._corners(quad, 0, -9999, 0, [0, 0, 0], [0, 0, 0], mark.n, 0, 0, 0, 0, rgb);
+      return;
+    }
+    const [ux, uy, uz] = mark.u,
+      [vx, vy, vz] = mark.v,
+      col = cell % 4,
+      row = (cell / 4) | 0;
+    this._corners(
+      quad,
+      mark.x + ux * ou + vx * ov,
+      mark.y + uy * ou + vy * ov,
+      mark.z + uz * ou + vz * ov,
+      [(ux * su) / 2, (uy * su) / 2, (uz * su) / 2],
+      [(vx * sv) / 2, (vy * sv) / 2, (vz * sv) / 2],
+      mark.n,
+      col / 4,
+      1 - (row + 1) / 4,
+      (col + 1) / 4,
+      1 - row / 4,
+      rgb,
+    );
+  }
+  _corners(quad, cx, cy, cz, t1, t2, n, u0, v0, u1, v1, rgb) {
+    const f32 = this._f32,
+      u32 = this._u32,
+      normal = (((n[0] * 127) & 255) | (((n[1] * 127) & 255) << 8) | (((n[2] * 127) & 255) << 16)) >>> 0,
+      color = ((rgb[0] & 255) | ((rgb[1] & 255) << 8) | ((rgb[2] & 255) << 16) | 4278190080) >>> 0,
+      corners = [
+        [-1, -1, u0, v0],
+        [1, -1, u1, v0],
+        [1, 1, u1, v1],
+        [-1, 1, u0, v1],
+      ];
+    let o = quad * 4 * DECAL_STRIDE;
+    for (const [a, b, u, v] of corners) {
+      f32[o] = cx + t1[0] * a + t2[0] * b;
+      f32[o + 1] = cy + t1[1] * a + t2[1] * b;
+      f32[o + 2] = cz + t1[2] * a + t2[2] * b;
+      u32[o + 3] = normal;
+      f32[o + 4] = u;
+      f32[o + 5] = v;
+      u32[o + 6] = color;
+      o += DECAL_STRIDE;
+    }
+  }
+}
+
 class FxSystem {
   constructor(engine, maxParticles = 2600) {
     this.engine = engine;
@@ -378,6 +671,12 @@ class FxSystem {
     this.floorAt = null;
     this.wind = () => 1;
     this.calm = false;
+    // Hit-stop: debris, beasts and projectiles (Game wraps their updates) run at stopScale for stopT real seconds.
+    // The player, the gun, tracers and lights never slow down.
+    this.stopT = 0;
+    this.stopScale = 1;
+    // Called on a casing's first bounce: (x, y, z)
+    this.onTink = null;
     try {
       const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
       this.calm = motionQuery.matches;
@@ -387,7 +686,20 @@ class FxSystem {
     } catch {}
     this._build();
     this._lights();
+    this.decals = new DecalLayer(engine);
     engine.onFrame((dt) => this.update(dt));
+  }
+  get worldScale() {
+    return this.stopT > 0 ? this.stopScale : 1;
+  }
+  hitStop(duration, scale = 0.05) {
+    if (this.calm) return;
+    this.stopScale = this.stopT > 0 ? Math.min(this.stopScale, scale) : scale;
+    this.stopT = Math.max(this.stopT, duration);
+  }
+  // kind: 'hole' (extra = surface), 'splat' (extra = palette), 'scorch'
+  decal(kind, x, y, z, nx, ny, nz, size = 0.1, extra = null) {
+    this.decals.add(kind, x, y, z, nx, ny, nz, size, extra);
   }
   _build() {
     const app = this.engine.app,
@@ -528,6 +840,8 @@ class FxSystem {
     light.t = 0;
     light.dur = dur;
     light.power = intensity;
+    // Rendered once at full power before it starts to fade (gameplay runs before this update in a frame).
+    light.fresh = true;
   }
   shake(amount) {
     if (!this.calm) {
@@ -617,6 +931,7 @@ class FxSystem {
       part.K = def;
       part.type = 0;
       part.rest = 0;
+      part.tinked = 0;
       part.glow = !!def.glow;
       part.s = size;
       part.life = lerp(def.life[0], def.life[1], Math.random()) * lifeMul;
@@ -682,7 +997,9 @@ class FxSystem {
     part.len = Math.min(streakLength, dist * 0.6);
     part.s = width;
     part.v = speed;
+    // First drawn frame: the streak starts at the muzzle; it ends with its tail on the hit point.
     part.t = 0;
+    part.fresh = true;
     part.life = dist / speed + 0.02;
     part.r = rgb[0];
     part.g = rgb[1];
@@ -764,72 +1081,38 @@ class FxSystem {
       this.live.push(part);
     }
   }
+  // Bullet or melee hit on the world: debris per surface, a short hot star that reads at range, and everything a
+  // little bigger far away so a hit at 40 m is still more than two pixels.
   impact(surface, x, y, z, nx, ny, nz, strength = 1) {
-    const dir = [nx + 1e-4, ny + 0.35, nz];
+    const dir = [nx + 1e-4, ny + 0.35, nz],
+      cam = this.engine.camera.getPosition(),
+      far = clamp(Math.hypot(x - cam.x, y - cam.y, z - cam.z) / 12, 1, 2.4),
+      many = (n) => Math.max(1, Math.round(n * strength));
+    if (surface !== 'water') {
+      this.burst('hit', x, y, z, strength >= 1 ? 2 : 1, 0.75 * far, {
+        dir: dir,
+        angle: 70,
+        speed: 0.35,
+        colors: surface === 'metal' || surface === 'stone' ? ['#fffbe8', '#ffe58a'] : ['#fff3c4', '#e8d6b0'],
+      });
+    }
     if (surface === 'wood') {
-      this.burst('chips', x, y, z, Math.round(5 * strength), 1, {
-        dir: dir,
-        angle: 50,
-        speed: 0.8,
-      });
-      this.burst('dust', x, y, z, 2, 0.6, {
-        dir: dir,
-        angle: 40,
-        colors: ['#c8935a', '#a27440'],
-      });
+      this.burst('chips', x, y, z, many(5), far, { dir: dir, angle: 50, speed: 0.8 });
+      this.burst('dust', x, y, z, 2, 0.6 * far, { dir: dir, angle: 40, colors: ['#c8935a', '#a27440'] });
+    } else if (surface === 'stone') {
+      this.burst('stone', x, y, z, many(5), far, { dir: dir, angle: 50, speed: 0.8 });
+      this.burst('spark', x, y, z, many(4), far, { dir: dir, angle: 55 });
+      this.burst('dust', x, y, z, 2, 0.6 * far, { dir: dir, angle: 40, colors: ['#b9bcc4', '#8f93a0'] });
+    } else if (surface === 'metal') {
+      this.burst('spark', x, y, z, many(9), 1.2 * far, { dir: dir, angle: 60 });
+    } else if (surface === 'water') {
+      this.burst('splash', x, y, z, many(7), far, { dir: [0, 1, 0], angle: 30 });
+      this.ring(x, y + 0.02, z, 0.1, 0.9, { color: '#c9e2f2', life: 0.4, width: 0.08, lit: true });
+    } else if (surface === 'leaf') {
+      this.burst('leaves', x, y, z, 3, 0.8, { dir: dir, angle: 70 });
     } else {
-      if (surface === 'stone') {
-        this.burst('stone', x, y, z, Math.round(5 * strength), 1, {
-          dir: dir,
-          angle: 50,
-          speed: 0.8,
-        });
-        this.burst('spark', x, y, z, 3, 1, {
-          dir: dir,
-          angle: 55,
-        });
-        this.burst('dust', x, y, z, 2, 0.6, {
-          dir: dir,
-          angle: 40,
-          colors: ['#b9bcc4', '#8f93a0'],
-        });
-      } else {
-        if (surface === 'metal') {
-          this.burst('spark', x, y, z, Math.round(8 * strength), 1.2, {
-            dir: dir,
-            angle: 60,
-          });
-        } else {
-          if (surface === 'water') {
-            this.burst('splash', x, y, z, Math.round(7 * strength), 1, {
-              dir: [0, 1, 0],
-              angle: 30,
-            });
-            this.ring(x, y + 0.02, z, 0.1, 0.9, {
-              color: '#c9e2f2',
-              life: 0.4,
-              width: 0.08,
-              lit: true,
-            });
-          } else {
-            if (surface === 'leaf') {
-              this.burst('leaves', x, y, z, 3, 0.8, {
-                dir: dir,
-                angle: 70,
-              });
-            } else {
-              this.burst('dirt', x, y, z, Math.round(5 * strength), 1, {
-                dir: dir,
-                angle: 45,
-              });
-              this.burst('dust', x, y, z, 2, 0.7, {
-                dir: dir,
-                angle: 35,
-              });
-            }
-          }
-        }
-      }
+      this.burst('dirt', x, y, z, many(6), far, { dir: dir, angle: 45 });
+      this.burst('dust', x, y, z, strength >= 1 ? 3 : 1, 0.75 * far, { dir: dir, angle: 35 });
     }
   }
   explode(x, y, z, radius = 5, tint = null) {
@@ -986,13 +1269,21 @@ class FxSystem {
     this.live.length = 0;
     this.tweens.length = 0;
     this._scale.clear();
+    this.decals.clear();
+    this.stopT = 0;
   }
   update(dt) {
+    this.stopT = Math.max(0, this.stopT - dt);
     for (const light of this.lights) {
       if (light.t >= light.dur) {
         if (light.e.enabled) {
           light.e.enabled = false;
         }
+        continue;
+      }
+      if (light.fresh) {
+        light.fresh = false;
+        light.e.light.intensity = light.power;
         continue;
       }
       light.t += dt;
@@ -1034,9 +1325,17 @@ class FxSystem {
       windX = wind * 0.92,
       windZ = wind * 0.38,
       litCount = 0;
+    const realDt = dt,
+      stopDt = dt * this.worldScale;
     for (let i = live.length - 1; i >= 0; i--) {
       const part = live[i];
-      part.t += dt;
+      // Debris freezes with the hit-stop; tracers, bolts and rings keep real time.
+      dt = part.type ? realDt : stopDt;
+      if (part.fresh) {
+        part.fresh = false;
+      } else {
+        part.t += dt;
+      }
       if (part.t >= part.life) {
         this.free.push(part);
         live[i] = live[live.length - 1];
@@ -1073,6 +1372,10 @@ class FxSystem {
       part.z += part.vz * dt;
       if ((def.grav || def.lie) && part.y < part.fy && part.vy < 0) {
         part.y = part.fy;
+        if (def.tink && !part.tinked && part.vy < -1.2 && this.onTink) {
+          part.tinked = 1;
+          this.onTink(part.x, part.y, part.z);
+        }
         if (def.bounce && part.vy < -1.2) {
           part.vy *= -def.bounce;
           part.vx *= 0.6;
@@ -1094,6 +1397,7 @@ class FxSystem {
       part.ry += part.wy * dt;
       part.rz += part.wz * dt;
     }
+    dt = realDt;
     const count = live.length;
     if (!count) {
       this.miLit.visible = false;
@@ -1151,8 +1455,8 @@ class FxSystem {
       } else if (part.type === 2 || part.type === 3) {
         let length, thickness;
         if (part.type === 2) {
-          const head = Math.min(part.d, part.t * part.v),
-            tail = Math.max(0, head - part.len);
+          const head = Math.min(part.d, part.len + part.t * part.v),
+            tail = Math.min(Math.max(0, head - part.len), part.d - 0.05);
           length = Math.max(0.05, head - tail);
           thickness = part.s;
           const mid = (head + tail) / 2;
@@ -1321,7 +1625,8 @@ class FxSystem {
       axes[8] = basis[8] * halfZ;
       this._box(slot, px, py, pz, red, green, blue, part.glow);
     }
-    this.vb.unlock();
+    // Upload only the slots in use (480 bytes per box), not the whole 1.25 MB buffer.
+    this.vb.unlock(0, count * 480);
     const glowCount = count - litCount;
     this.miLit.mesh.primitive[0].count = litCount * 36;
     this.miLit.visible = litCount > 0;

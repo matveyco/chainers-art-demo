@@ -293,8 +293,8 @@ class ViewModel {
         m.update();
         return m;
       },
-      hot = mat(energy ? '#e8fffb' : '#fff4d6', 9),
-      flame = mat(energy ? def.tracer : '#ffa53a', 5.5),
+      hot = mat(energy ? '#e8fffb' : '#ffe9a6', 5),
+      flame = mat(energy ? def.tracer : '#ff7414', 3.4),
       flash = (this.flash = ent('flash')),
       piece = (material, sx, sy, sz, x, y, z, roll = 0) => {
         const node = ent('flash_p');
@@ -314,7 +314,7 @@ class ViewModel {
     flash.addChild(this.flashTongue);
     piece(hot, 0.055, 0.055, 0.03, 0, 0, 0.012);
     for (let i = 0; i < 3; i++) {
-      piece(flame, 0.2, 0.042, 0.008, 0, 0, 0.026, i * 60);
+      piece(flame, 0.2, 0.05, 0.01, 0, 0, 0.026, i * 60);
     }
     for (let i = 0; i < 4; i++) {
       // short side prongs, splayed forward
@@ -1083,7 +1083,8 @@ class Arsenal {
         angle: 28,
         speed: 0.6,
       });
-      fx.flash(muzzle.x, muzzle.y, muzzle.z, '#ffb35a', heavy ? 10 : weapon.auto ? 4 : 6.5, 12, 0.07);
+      // The flash light sits half a metre out so it lights the world and only grazes the gun.
+      fx.flash(muzzle.x + aim.x * 0.5, muzzle.y + aim.y * 0.5, muzzle.z + aim.z * 0.5, '#ffb35a', heavy ? 6 : weapon.auto ? 2.4 : 3.8, 12, 0.07);
       if (weapon.id === 'nailer') {
         this._ejectCasing(view, 'brass');
       }
@@ -1093,7 +1094,7 @@ class Arsenal {
         dir: [aim.x, aim.y, aim.z],
         angle: 30,
       });
-      fx.flash(muzzle.x, muzzle.y, muzzle.z, weapon.tracer, 5, 11, 0.08);
+      fx.flash(muzzle.x + aim.x * 0.5, muzzle.y + aim.y * 0.5, muzzle.z + aim.z * 0.5, weapon.tracer, 3.5, 11, 0.08);
       if (weapon.kind === 'lob') {
         fx.burst('gunsmoke', muzzle.x + aim.x * 0.5, muzzle.y + aim.y * 0.5, muzzle.z + aim.z * 0.5, 5, 2.2, {
           dir: [aim.x, aim.y + 0.3, aim.z],
@@ -1104,7 +1105,7 @@ class Arsenal {
     }
     this.mobs.hear(player.pos.x, player.pos.z, weapon.id === 'arc' ? 25 : 55);
     if (this.cb.shot) {
-      this.cb.shot(weapon, rounds, hits, kills);
+      this.cb.shot(weapon, rounds, hits, kills, false, doubleK * boost);
     }
   }
   // One hitscan ray from the eye along the true aim: pierces beasts (never the same one twice), stops at the world.
@@ -1246,7 +1247,7 @@ class Arsenal {
       // Bullet holes stay on terrain and fixed solids (not on water or on props that break).
       const breakable = worldHit.solid && worldHit.solid.ref && worldHit.solid.ref.hurt;
       if (!water && !breakable && fx.decal) {
-        fx.decal('hole', worldHit.x, worldHit.y, worldHit.z, worldHit.nx, worldHit.ny, worldHit.nz, pellets > 1 ? 0.07 : 0.1, surf);
+        fx.decal('hole', worldHit.x, worldHit.y, worldHit.z, worldHit.nx, worldHit.ny, worldHit.nz, (pellets > 1 ? 0.07 : 0.1) * (surf === 'ground' ? 1.7 : 1), surf);
       }
       if (pellet < 2 && this.cb.impact) {
         this.cb.impact(surf, worldHit.x, worldHit.y, worldHit.z);
@@ -1715,7 +1716,7 @@ class Arsenal {
       camera = this.engine.camera.getWorldTransform(),
       player = this.player;
     // Out to the right, up and a little back, in camera space; plus the player's own velocity.
-    tmpRight.set(1.6 + Math.random() * 0.8, 1.3 + Math.random() * 0.6, 0.4 + Math.random() * 0.4).mulScalar(k);
+    tmpRight.set(0.75 + Math.random() * 0.5, 1.5 + Math.random() * 0.5, 0.2 + Math.random() * 0.3).mulScalar(k);
     camera.transformVector(tmpRight, tmpRight);
     tmpRight.x += player.vel.x;
     tmpRight.y += player.vel.y;
@@ -1726,11 +1727,9 @@ class Arsenal {
   // shotgun, the jar's casing from the launcher (P27).
   _ejectSpent(view, weapon, count) {
     const kind = weapon.id === 'shotgun' ? 'shell' : weapon.id === 'launcher' ? 'jar' : 'brass';
+    // They tinkle when they land (FxSystem.onTink).
     for (let i = 0; i < Math.min(count, 6); i++) {
       this._ejectCasing(view, kind, 0.35 + Math.random() * 0.3);
-    }
-    if (this.cb.sfx) {
-      this.cb.sfx('shell');
     }
   }
   // ---- the first-person gun: every motion is computed from state and springs here
