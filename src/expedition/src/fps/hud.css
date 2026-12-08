@@ -399,6 +399,38 @@
   margin-left: 4px;
   color: var(--paper-dim);
 }
+/* An elite's intro during the hold-out: one short line under the wave pips instead of the centre title. */
+#holdout .note {
+  display: none;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 2px;
+  white-space: nowrap;
+}
+#holdout .note.on {
+  display: flex;
+  animation: hold-note-in 0.15s ease-out;
+}
+@keyframes hold-note-in {
+  from {
+    opacity: 0;
+  }
+}
+#holdout .note b {
+  font-size: 18px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--amber);
+  text-shadow: 0 2px 0 #0e0905;
+}
+#holdout .note small {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--paper-dim);
+}
+#holdout .note small:empty {
+  display: none;
+}
 
 /* ---------- squad, order, supports (top left) ---------- */
 #squad {
@@ -811,6 +843,11 @@
 #slots .slot .am {
   font-size: 12px;
 }
+#slots .slot .am.inf {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 12px;
+}
 #slots .slot .am.out {
   color: var(--foe);
 }
@@ -861,6 +898,12 @@
   font-size: 20px;
   color: var(--paper-dim);
   padding-bottom: 2px;
+}
+#reserve .inf {
+  font-size: 34px;
+  font-weight: 700;
+  line-height: 0.6;
+  vertical-align: -2px;
 }
 #reserve.few {
   color: var(--amber);
@@ -1183,14 +1226,16 @@
 }
 
 /* ---------- centre: aimed beast, ammo cue, kill lines, streak, medkit, shield crack ---------- */
+/* Anchored by hud.js just above the aimed beast's head (bottom centre of the plate on the head top). */
 #tgt {
   position: absolute;
   left: 0;
-  top: calc(-144px * var(--s));
+  top: 0;
   width: 160px;
   margin-left: -80px;
-  transform: scale(var(--s));
-  transform-origin: 50% 0;
+  transform: translate(0, -100%) scale(var(--s));
+  transform-origin: 50% 100%;
+  will-change: transform;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1383,6 +1428,10 @@
 }
 .wmark.edge span::after {
   content: ' ›';
+}
+/* On the same bearing as a nearer or active marker: the diamond only. */
+.wmark.short span {
+  display: none;
 }
 .dmg {
   font-size: max(15px, calc(20px * var(--s)));
