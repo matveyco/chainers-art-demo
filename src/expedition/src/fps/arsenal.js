@@ -1,6 +1,8 @@
 import { pc, ent, walkTree } from '../world/engine.js';
 import { clamp, lerp, easeOutBack } from '../core/util.js';
 import { WEAPONS, WEAPON_UPGRADE, VIEW, PLAYER } from './config.js';
+import { attachArms, poseTrigger } from './viewarms.js';
+import { metalMaterials, viewLook } from './viewenv.js';
 
 // Live stats of one gun: the table entry, its tuning from level 3, upgrade level and the player's perks.
 function weaponStats(id, level = 1, tune = null, playerStats = null) {
@@ -112,17 +114,19 @@ var VIEW_PART_TRAVEL = {
     slide: 0.02,
     spin: 60,
   },
+  // The driver block's travel; at 35 mm its guide rods just meet the collar (artist-checked).
   nailer: {
-    slide: 0.04,
+    slide: 0.035,
     mag: 0.16,
     spin: 45,
   },
+  // The knuckle turns on the pin without a gap up to about 35-40 degrees.
   shotgun: {
-    slide: 0.015,
-    break: 40,
+    break: 35,
   },
+  // 7 cm of bolt travel clears the scope with the handle lifted.
   rifle: {
-    pump: 0.085,
+    pump: 0.07,
     mag: 0.14,
   },
   caster: {
@@ -130,12 +134,48 @@ var VIEW_PART_TRAVEL = {
     spin: 60,
   },
   launcher: {
-    break: 38,
+    break: 35,
   },
   arc: {
     slide: 0.03,
     spin: 40,
   },
+};
+// Gun nodes the view model drives (see the art hand-off: .work/art/INTEGRATION.md).
+var PART_NAMES = [
+  'slide',
+  'spin',
+  'mag',
+  'break',
+  'pump',
+  'muzzle',
+  'eject',
+  'sight',
+  'trigger',
+  'hammer',
+  'hammer_l',
+  'hammer_r',
+  'latch',
+  'shell',
+  'shell_l',
+  'shell_r',
+];
+// Trigger pull (degrees about the blade's local X), and the latch: [axis 'x' | 'y', degrees open].
+var TRIGGER_PULL = { revolver: 18, shotgun: 12, nailer: 18, rifle: 14, caster: 16, launcher: 12, arc: 16 };
+var LATCH_OPEN = { shotgun: ['y', 22], launcher: ['x', -14], caster: ['y', 65] };
+// Hip framing per gun, in camera space after the gun-FOV scale: hip [right, up, forward(-)] in metres and turn
+// [yaw (muzzle to the left +), pitch (muzzle up +), roll] in degrees. Both fade out as the gun comes up to the
+// sight, so aiming still lines up each gun's `sight` node on the axis. Checked at the game camera: the gun reads
+// bigger than the hands, its side shows, and nothing reaches the near plane.
+var VIEW_FIT = {
+  default: { hip: null, turn: [0, 0, 0] },
+  revolver: { hip: [0.15, -0.15, -0.52], turn: [10, 3, -4] },
+  nailer: { hip: [0.16, -0.17, -0.58], turn: [12, 3, -3] },
+  shotgun: { hip: [0.16, -0.17, -0.58], turn: [10, 3, -3] },
+  rifle: { hip: [0.19, -0.2, -0.62], turn: [8, 2, -3] },
+  caster: { hip: [0.15, -0.17, -0.66], turn: [8, 3, -3] },
+  launcher: { hip: [0.17, -0.19, -0.64], turn: [12, 3, -3] },
+  arc: { hip: [0.16, -0.17, -0.6], turn: [12, 3, -3] },
 };
 var partTravel = (weaponId, part) =>
   VIEW_PART_TRAVEL[weaponId] && VIEW_PART_TRAVEL[weaponId][part] !== void 0
@@ -175,6 +215,11 @@ var RELOAD_KEYS = {
 var reloadStyle = (view, id) =>
   view.parts.break ? (id === 'launcher' ? 'jar' : 'break') : view.parts.mag ? 'mag' : id === 'revolver' ? 'cylinder' : 'mag';
 
+// The blood decal of a beast: its land (woods, marsh, shard); nests and anything else are shard.
+var splatFamily = (mob) => {
+  const zone = mob.def && mob.def.zone;
+  return zone === 'woods' || zone === 'marsh' ? zone : 'shard';
+};
 // Casings: [half size x, y, z] in metres and colour.
 var CASINGS = {
   brass: { size: [0.007, 0.007, 0.018], color: '#d8a83a', fx: ['#d8a83a', '#c4922a', '#e6c05a'] },
@@ -205,6 +250,7 @@ function legacyPlayer(player) {
 class ViewModel {
   constructor(engine, weaponId, colors) {
     this.id = weaponId;
+    this.engine = engine;
     const def = WEAPONS[weaponId],
       holder = (this.holder = ent('view_' + weaponId)),
       hasModel = engine.hasModel(def.model),
@@ -221,16 +267,26 @@ class ViewModel {
     holder.addChild(gun);
     this.parts = {};
     this.rest = {};
+    // The hands: fp_arms on the gun's grip (right) and grip_l (left), posed for this gun (viewarms.js).
+    let gripL = null;
+    walkTree(gun, (node) => {
+      if (node.name === 'grip_l') gripL = node;
+    });
+    this.arms = hasModel ? attachArms(engine, weaponId, gun, gripL) : null;
     walkTree(gun, (node) => {
       const nodeName = node.name || '';
-      if (['slide', 'spin', 'mag', 'break', 'pump', 'muzzle', 'eject', 'sight', 'arm_l'].includes(nodeName)) {
+      if (PART_NAMES.includes(nodeName)) {
         this.parts[nodeName] = node;
         this.rest[nodeName] = {
           p: node.getLocalPosition().clone(),
           r: node.getLocalEulerAngles().clone(),
         };
       }
-      if (nodeName.startsWith('glow_')) {
+      if (nodeName === 'glow_vents') {
+        // The caster's vents keep their own heat (ventHeat), not the shared glow.
+        this.ventMats = [];
+        engine.glowOf(node, this.ventMats);
+      } else if (nodeName.startsWith('glow_')) {
         (this.glow || (this.glow = [])).push(node);
       }
       if (node.render) {
@@ -252,6 +308,7 @@ class ViewModel {
         }
       }
     });
+    if (viewLook.metal && engine.app) metalMaterials(engine.app, gun);
     this.glowMats = [];
     if (this.glow) {
       const mats = [];
@@ -275,10 +332,23 @@ class ViewModel {
     this.flashN = 0;
     this.heat = 0;
     this.boltCase = false;
+    // Seconds since the last shot, the trigger (0 rest … 1 pulled), the shotgun's two hammers and chambers
+    // (fired = down / spent until the action opens), the caster's slow vent heat.
+    this.shotT = 9;
+    this.trigK = 0;
+    this.hammer = { l: 0, r: 0 };
+    this.fired = { l: false, r: false };
+    this.reloadFired = { l: false, r: false };
+    this.ventHeat = 0;
   }
   // The muzzle flash lives on the view-model layer so the gun cannot hide it: a white-hot core, a three-petal star
   // of flame and a forward tongue, all additive. Scaled, turned and stretched at random on every shot.
   _buildFlash(def) {
+    const sheet = this.engine.tex && this.engine.tex('muzzle');
+    if (sheet && (def.kind === 'bullet' || def.kind === 'lob')) {
+      this._buildFlashCards(sheet);
+      return;
+    }
     const energy = def.kind !== 'bullet',
       mat = (hex, intensity, opacity = 0) => {
         const m = new pc.StandardMaterial();
@@ -334,6 +404,80 @@ class ViewModel {
     flash.removeChild(core);
     this.flashTongue.addChild(tongue);
     this.flashTongue.addChild(core);
+    (this.parts.muzzle || this.gun).addChild(flash);
+    if (!this.parts.muzzle) {
+      flash.setLocalPosition(this.muzzleLocal);
+    }
+    flash.enabled = false;
+  }
+  // The painted flash (textures/muzzle.png, 4 frames of 64 px): a front star facing back down the barrel (frames 0
+  // and 1, rolled in 90 degree steps) and two crossed side cones along the barrel (frames 2 and 3, u = 0 at the
+  // muzzle). Additive and unlit on the view-model layer, so it cannot be hidden by the gun; the frames are picked
+  // at random on every shot (see Arsenal._animate).
+  _buildFlashCards(sheet) {
+    sheet.addressU = pc.ADDRESS_CLAMP_TO_EDGE;
+    sheet.addressV = pc.ADDRESS_CLAMP_TO_EDGE;
+    sheet.minFilter = pc.FILTER_NEAREST_MIPMAP_NEAREST;
+    sheet.magFilter = pc.FILTER_NEAREST;
+    const device = this.engine.app.graphicsDevice,
+      flash = (this.flash = ent('flash')),
+      mat = this.engine._flashMat || (this.engine._flashMat = (() => {
+        const m = new pc.StandardMaterial();
+        m.name = 'muzzle_card';
+        m.useLighting = false;
+        m.useFog = false;
+        m.diffuse = new pc.Color(0, 0, 0);
+        m.emissive = new pc.Color(1, 1, 1);
+        m.emissiveMap = sheet;
+        // An alpha-tested opaque card keeps the painted colours (additive orange on a blue sky turns pink);
+        // bright enough for the bloom to catch it (art hand-off: x1.5-3).
+        m.emissiveIntensity = 1.8;
+        m.opacityMap = sheet;
+        m.opacityMapChannel = 'a';
+        m.alphaTest = 0.5;
+        m.cull = pc.CULLFACE_NONE;
+        m.update();
+        return m;
+      })()),
+      card = (frame, corners) => {
+        const u0 = frame / 4,
+          u1 = (frame + 1) / 4,
+          geometry = new pc.Geometry();
+        geometry.positions = [];
+        geometry.uvs = [];
+        // corners: [x, y, z, u (0..1 within the frame), v]
+        for (const c of corners) {
+          geometry.positions.push(c[0], c[1], c[2]);
+          geometry.uvs.push(u0 + (u1 - u0) * c[3], c[4]);
+        }
+        geometry.indices = [0, 1, 2, 0, 2, 3];
+        const quad = pc.Mesh.fromGeometry(device, geometry),
+          node = ent('flash_card');
+        node.addComponent('render', { type: 'asset', meshInstances: [new pc.MeshInstance(quad, mat, node)], castShadows: false, receiveShadows: false });
+        flash.addChild(node);
+        node.enabled = false;
+        return node;
+      },
+      F = 0.085,
+      L = 0.24,
+      W = 0.06;
+    // front stars, in the plane across the bore
+    this.flashFront = [0, 1].map((frame) => card(frame, [[-F, -F, 0.005, 0, 0], [F, -F, 0.005, 1, 0], [F, F, 0.005, 1, 1], [-F, F, 0.005, 0, 1]]));
+    // side cones: one card in the bore's vertical plane, one in its horizontal plane
+    this.flashSide = [2, 3].map((frame) => {
+      const holder = ent('flash_side');
+      flash.addChild(holder);
+      for (const flat of [false, true]) {
+        const c = card(frame, flat
+          ? [[-W, 0, 0, 0, 0], [-W, 0, L, 1, 0], [W, 0, L, 1, 1], [W, 0, 0, 0, 1]]
+          : [[0, -W, 0, 0, 0], [0, -W, L, 1, 0], [0, W, L, 1, 1], [0, W, 0, 0, 1]]);
+        c.reparent(holder);
+        c.enabled = true;
+      }
+      holder.enabled = false;
+      return holder;
+    });
+    this.flashTongue = null;
     (this.parts.muzzle || this.gun).addChild(flash);
     if (!this.parts.muzzle) {
       flash.setLocalPosition(this.muzzleLocal);
@@ -510,6 +654,9 @@ class Arsenal {
     this._killed = [];
     this._run = 0;
     this.casings = new CasingPool(engine, fx);
+    // Live-tunable from the console (__fps.arsenal.viewFit.<gun>.hip / .turn).
+    this.viewFit = VIEW_FIT;
+    this.viewLook = viewLook;
   }
   setColors(colors) {
     Object.assign(this.colors, colors);
@@ -919,6 +1066,10 @@ class Arsenal {
     this.reloadT = Math.max(0.2, weapon.reload);
     this._reloadK = 0;
     this._reloadStyle = reloadStyle(this.view, weapon.id);
+    // Which chambers the opened action shows spent (the shotgun's shells come out, fresh ones go in).
+    const view = this.view;
+    view.reloadFired.l = view.fired.l || weapon.id !== 'shotgun';
+    view.reloadFired.r = view.fired.r || weapon.id !== 'shotgun';
     this.want = 0;
     this.wantAlt = 0;
     if (this.cb.reload) {
@@ -1072,7 +1223,7 @@ class Arsenal {
     // Kill splats on the ground under the beasts that died to this pull.
     for (const mob of this._killed) {
       const groundY = this.level.heightAt ? this.level.heightAt(mob.x, mob.z) : mob.y;
-      fx.decal && fx.decal('splat', mob.x, groundY, mob.z, 0, 1, 0, clamp(mob.r * 0.9, 0.4, 1.1), mob.colors);
+      fx.decal && fx.decal('splat', mob.x, groundY, mob.z, 0, 1, 0, clamp(mob.r * 0.9, 0.4, 1.1), mob.colors, splatFamily(mob));
     }
     // ---- feel: everything starts on this frame
     const doubleK = rounds > 1 ? 1.5 : 1;
@@ -1092,6 +1243,15 @@ class Arsenal {
     view.flashT = GUN.flashTime;
     view.flashN = GUN.flashFrames;
     view.heat = Math.min(1, view.heat + 0.12);
+    view.shotT = 0;
+    view.ventHeat = Math.min(1.5, view.ventHeat + 0.06);
+    if (weapon.id === 'shotgun') {
+      // Shot one drops the right hammer, shot two the left; both barrels drop both.
+      for (let n = 0; n < rounds; n++) {
+        const side = !view.fired.r ? 'r' : 'l';
+        view.fired[side] = true;
+      }
+    }
     if (weapon.id === 'rifle') {
       view.boltT = 0;
       view.boltCase = true;
@@ -1246,7 +1406,7 @@ class Arsenal {
         if (hits === 1 && Math.random() < (pellets > 1 ? 0.2 : 0.6)) {
           const behind = level.solids.ray(hitX, hitY, hitZ, dir.x, dir.y - 0.25, dir.z, 3, 'shot');
           if (behind && fx.decal) {
-            fx.decal('splat', behind.x, behind.y, behind.z, behind.nx, behind.ny, behind.nz, 0.28 + Math.random() * 0.25, mob.colors);
+            fx.decal('splat', behind.x, behind.y, behind.z, behind.nx, behind.ny, behind.nz, 0.28 + Math.random() * 0.25, mob.colors, splatFamily(mob));
           }
         }
       }
@@ -1282,7 +1442,7 @@ class Arsenal {
       // Bullet holes stay on terrain and fixed solids (not on water or on props that break).
       const breakable = worldHit.solid && worldHit.solid.ref && worldHit.solid.ref.hurt;
       if (!water && !breakable && fx.decal) {
-        fx.decal('hole', worldHit.x, worldHit.y, worldHit.z, worldHit.nx, worldHit.ny, worldHit.nz, (pellets > 1 ? 0.07 : 0.1) * (surf === 'ground' ? 1.7 : 1), surf);
+        fx.decal('hole', worldHit.x, worldHit.y, worldHit.z, worldHit.nx, worldHit.ny, worldHit.nz, (pellets > 1 ? 0.07 : 0.1) * (surf === 'ground' ? 1.3 : 1), surf);
       }
       if (pellet < 2 && this.cb.impact) {
         this.cb.impact(surf, worldHit.x, worldHit.y, worldHit.z);
@@ -1771,6 +1931,70 @@ class Arsenal {
       this._ejectCasing(view, kind, 0.35 + Math.random() * 0.3);
     }
   }
+  // ---- the action: trigger and trigger finger, hammers, latch and the rounds in an open breech
+  _animateAction(dt, weapon, view, reloadK) {
+    const parts = view.parts,
+      rest = view.rest,
+      id = weapon.id,
+      input = this.input;
+    view.shotT += dt;
+    // The finger stays on a pulled trigger while the button is held (and through a beam or a charge).
+    const held = !!input.down.fire && input.live && this.state === 'ready',
+      want = held || this.beamOn || this.charge > 0 || view.shotT < 0.05 ? 1 : 0;
+    view.trigK = approach(view.trigK, want, want > view.trigK ? 70 : 24, dt);
+    const trig = Math.round(view.trigK * 40) / 40;
+    if (parts.trigger) {
+      const r = rest.trigger.r;
+      parts.trigger.setLocalEulerAngles(r.x + (TRIGGER_PULL[id] || 15) * trig, r.y, r.z);
+    }
+    poseTrigger(view.arms, trig);
+    // Revolver: the hammer falls on the shot (modelled cocked) and is thumbed back before the next one.
+    if (parts.hammer) {
+      const interval = 60 / weapon.rpm,
+        t = view.shotT,
+        fall = t < 0.025 ? t / 0.025 : 1 - smoothstep(interval * 0.3, interval * 0.8, t),
+        r = rest.hammer.r;
+      parts.hammer.setLocalEulerAngles(r.x + 45 * fall, r.y, r.z);
+    }
+    // Shotgun: a fired barrel's hammer stays down until the action opens (reload 20-35 %); in the outpost, where
+    // nothing is spent, they cock again after a moment.
+    if (parts.hammer_l || parts.hammer_r) {
+      if (reloadK >= 0.2 || (this.free && view.shotT > 0.45)) {
+        view.fired.l = view.fired.r = false;
+      }
+      for (const side of ['l', 'r']) {
+        const node = parts['hammer_' + side];
+        if (!node) continue;
+        const target = view.fired[side] ? 1 : 0,
+          r = rest['hammer_' + side].r;
+        view.hammer[side] = approach(view.hammer[side], target, target > view.hammer[side] ? 110 : 16, dt);
+        node.setLocalEulerAngles(r.x + 40 * view.hammer[side], r.y, r.z);
+      }
+    }
+    // Top lever / side gate: open before the action opens, shut after it closes.
+    if (parts.latch && LATCH_OPEN[id]) {
+      const [axis, deg] = LATCH_OPEN[id],
+        open = reloadK < 0 ? 0 : id === 'caster' ? bump(reloadK, 0.01, 0.12, 0.62, 0.74) : bump(reloadK, 0, 0.07, 0.8, 0.88),
+        r = rest.latch.r;
+      parts.latch.setLocalEulerAngles(r.x + (axis === 'x' ? deg * open : 0), r.y + (axis === 'y' ? deg * open : 0), r.z);
+    }
+    // Rounds in the breech: spent ones slide out and vanish at the eject key, fresh ones slide in before the seat.
+    const chamber = (node, restP, spent, travel, out, gone, load) => {
+      let z = 0,
+        show = true;
+      if (reloadK >= 0 && spent) {
+        if (reloadK < out[0]) z = 0;
+        else if (reloadK < out[1]) z = -travel * smoothstep(out[0], out[1], reloadK);
+        else if (reloadK < load[0]) show = reloadK < gone;
+        else z = -travel * (1 - smoothstep(load[0], load[1], reloadK));
+      }
+      node.setLocalPosition(restP.x, restP.y, restP.z + z);
+      if (node.enabled !== show) node.enabled = show;
+    };
+    if (parts.shell_r) chamber(parts.shell_r, rest.shell_r.p, view.reloadFired.r, 0.08, [0.18, 0.23], 0.23, [0.38, 0.47]);
+    if (parts.shell_l) chamber(parts.shell_l, rest.shell_l.p, view.reloadFired.l, 0.08, [0.18, 0.23], 0.23, [0.52, 0.61]);
+    if (parts.shell) chamber(parts.shell, rest.shell.p, true, 0.15, [0.17, 0.25], 0.25, [0.42, 0.55]);
+  }
   // ---- the first-person gun: every motion is computed from state and springs here
   _animate(dt, weapon, view) {
     const player = this.player,
@@ -1805,13 +2029,15 @@ class Arsenal {
     const hipK = 1 - this.ads * 0.88,
       bobW = player.bob * hipK,
       bobPhase = player.bobT;
-    let hip = weapon.hip || VIEW.hip,
+    const fit = VIEW_FIT[weapon.id] || VIEW_FIT.default,
+      fitK = 1 - this.ads;
+    let hip = fit.hip || weapon.hip || VIEW.hip,
       x = lerp(hip[0], view.adsPos.x, this.ads),
       posY = lerp(hip[1], view.adsPos.y, this.ads),
       posZ = lerp(hip[2], view.adsPos.z, this.ads),
-      pitch = 0,
-      yaw = 0,
-      roll = 0;
+      pitch = fit.turn[1] * fitK,
+      yaw = fit.turn[0] * fitK,
+      roll = fit.turn[2] * fitK;
     x += Math.cos(bobPhase) * 0.014 * bobW - sway.x.x * 0.003 * hipK;
     posY +=
       Math.sin(bobPhase * 2) * 0.012 * bobW +
@@ -1842,7 +2068,8 @@ class Arsenal {
     let magK = 0,
       breakK = 0,
       armK = 0;
-    const handling = weapon.handling;
+    const handling = weapon.handling,
+      reloadK = this.state === 'reload' ? clamp(this.t / this.reloadT, 0, 1) : -1;
     if (this.state === 'draw') {
       const k = clamp(this.t / handling[0], 0, 1),
         drop = 1 - easeOutBack(k);
@@ -1948,12 +2175,15 @@ class Arsenal {
     if (parts.break) {
       parts.break.setLocalEulerAngles(rest.break.r.x + partTravel(weapon.id, 'break') * breakK, rest.break.r.y, rest.break.r.z);
     }
-    if (parts.arm_l) {
-      parts.arm_l.setLocalPosition(
-        rest.arm_l.p.x,
-        rest.arm_l.p.y - 0.12 * armK - (this.state === 'throw' ? Math.sin(clamp(this.t / 0.5, 0, 1) * Math.PI) * 0.3 : 0),
-        rest.arm_l.p.z,
-      );
+    this._animateAction(dt, weapon, view, reloadK);
+    // The left hand lets go of the fore-end to fetch a magazine, and to throw.
+    const leftArm = view.arms && view.arms.l;
+    if (leftArm) {
+      const drop = 0.12 * armK + (this.state === 'throw' ? Math.sin(clamp(this.t / 0.5, 0, 1) * Math.PI) * 0.3 : 0);
+      if (drop !== leftArm.drop) {
+        leftArm.drop = drop;
+        leftArm.root.setLocalPosition(leftArm.rest.x, leftArm.rest.y - drop, leftArm.rest.z);
+      }
     }
     view.heat = Math.max(0, view.heat - dt * 0.9);
     const ammo = this.ammo[this.id],
@@ -1968,6 +2198,20 @@ class Arsenal {
         }
       }
     }
+    // Caster vents: a slow heat that builds over a long burst and stays lit after it (+0.06 a shot, 0.25/s).
+    if (view.ventMats) {
+      view.ventHeat = Math.max(0, view.ventHeat - dt * 0.25);
+      const vent = 0.1 + 1.3 * view.ventHeat;
+      for (const glowSet of view.ventMats) {
+        if (Math.abs(vent - glowSet.k) > 0.02) {
+          glowSet.k = vent;
+          for (const entry of glowSet.mis) {
+            entry.m.emissiveIntensity = entry.base * vent;
+            entry.m.update();
+          }
+        }
+      }
+    }
     // Muzzle flash: at least GUN.flashFrames rendered frames, the first one full size.
     view.flashT -= dt;
     const flashOn = (view.flashT > 0 || view.flashN > 0) && !scoped;
@@ -1979,8 +2223,21 @@ class Arsenal {
         base = weapon.pellets > 1 ? 1.75 : weapon.id === 'rifle' ? 1.5 : weapon.id === 'launcher' ? 1.3 : weapon.id === 'nailer' ? 0.8 : weapon.kind === 'bullet' ? 1.1 : 0.9,
         scale = base * (0.85 + Math.random() * 0.35) * (firstFrame ? 1 : 0.62);
       view.flash.setLocalScale(scale, scale, scale);
-      view.flash.setLocalEulerAngles(0, 0, Math.random() * 360);
-      view.flashTongue.setLocalScale(1, 1, 0.7 + Math.random() * 0.7);
+      if (view.flashFront) {
+        // Painted cards: a new front star and side cone on the shot frame, the front rolled in 90 degree steps.
+        if (firstFrame) {
+          const front = Math.random() < 0.5 ? 0 : 1,
+            side = Math.random() < 0.5 ? 0 : 1;
+          view.flashFront.forEach((c, i) => (c.enabled = i === front));
+          view.flashSide.forEach((c, i) => (c.enabled = i === side));
+          view.flashFront[front].setLocalEulerAngles(0, 0, ((Math.random() * 4) | 0) * 90);
+          view.flashSide[side].setLocalEulerAngles(0, 0, Math.random() * 90);
+          view.flashSide[side].setLocalScale(1, 1, 0.8 + Math.random() * 0.5);
+        }
+      } else {
+        view.flash.setLocalEulerAngles(0, 0, Math.random() * 360);
+        view.flashTongue.setLocalScale(1, 1, 0.7 + Math.random() * 0.7);
+      }
     }
     view.flashN = Math.max(0, view.flashN - 1);
   }
