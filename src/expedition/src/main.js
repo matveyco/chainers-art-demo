@@ -48,7 +48,7 @@ var randomUserName = () => `${pick(NAME_ADJECTIVES)}${pick(NAME_NOUNS)}_${String
 var loginEl = document.getElementById('login');
 var LOGO_HTML = '<div class="logo">Chainer&rsquo;s<small>EXPEDITION</small></div>';
 var assetsReady = false;
-var _uid = 0;
+var loadProgress = 0;
 var pendingUser = null;
 var POND_TILES = randomUserName();
 function renderLogin() {
@@ -58,7 +58,7 @@ function renderLogin() {
     <div class="name"><b id="lg-name">${POND_TILES}</b><button class="btn ghost sm" id="lg-roll" aria-label="New random name">Reroll</button></div>
     <button class="btn green wide" id="lg-play">${assetsReady ? 'Play' : 'Loading\u2026'}</button>
     ${savedUsers.length ? `<div class="tiny">Continue as</div><div class="saved">${savedUsers.map((user) => `<button class="btn ghost sm" data-user="${user}">${user}</button>`).join('')}</div>` : ''}
-    <div id="loading" class="${assetsReady ? 'hide' : ''}"><div class="bar"><i id="lg-bar" style="width:${_uid * 100}%"></i></div></div>
+    <div id="loading" class="${assetsReady ? 'hide' : ''}"><div class="bar"><i id="lg-bar" style="width:${loadProgress * 100}%"></i></div></div>
     <div class="tiny">A prototype for mouse and keyboard. Test login: a random name, progress saved in this browser.</div>
   </div>`;
   loginEl.querySelector('#lg-roll').onclick = () => {
@@ -97,7 +97,7 @@ function onPlay(user) {
   sfx.list(engine.manifest.sfx);
   await Promise.all([
     engine.loadAssets((progress) => {
-      _uid = progress;
+      loadProgress = progress;
       const bar = document.getElementById('lg-bar');
       if (bar) {
         bar.style.width = (progress * 100).toFixed(0) + '%';
@@ -116,7 +116,11 @@ function onPlay(user) {
     }
   }
 })();
+let started = false;
 function startGame(user) {
+  // a second click on Play while the game is starting must not build a second Game
+  if (started) return;
+  started = true;
   try {
     sessionStorage.setItem('chainers_fps_user', user);
   } catch {}
