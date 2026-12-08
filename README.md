@@ -18,9 +18,8 @@ site/                     static root, served as is
   assets/                 favicon, shared fonts (OFL)
   vendor/playcanvas/      engine build shared by all demos (MIT)
   demos/<slug>/           one folder per demo
-src/<slug>/               demo sources (ES modules, styles, page template): gaptooth, brawl, homestead
-                          (city and expedition have no sources here: each is built in its own project, straight into
-                          site/demos/<slug>/)
+src/<slug>/               demo sources (ES modules, styles, page template): gaptooth, brawl, homestead, expedition
+                          (city has no sources here: it is built in its own project, straight into site/demos/city/)
 tools/build.mjs           bundles src/<slug> into site/demos/<slug> (all demos, or the slugs given)
 nginx/                    config for the site container
 compose.yml               the site container (nginx, localhost:4190)
@@ -88,7 +87,7 @@ Any static server also works (`npx serve site`), without the production headers.
 - **Run and progress**: experience during a run gives a choice of one perk out of three; scrap and shards brought home pay for guns, upgrades, supplies and squad slots.
 - **Squad**: up to three AI Chainers who follow, hold, focus a marked target and revive you. There is no network play.
 - **Saved** in the browser only; there are no accounts.
-- **Layout here**: same as City (its own PlayCanvas in `app.<hash>.js`, assets with `?v=<hash>`, sounds in `audio/`). It shares Homestead's look and engine code and borrows models from Homestead and City. It is built in its own project and only the finished files are committed here, so there is nothing to edit in this repo.
+- **Layout here**: its own PlayCanvas in `app.<hash>.js`, assets with `?v=<hash>`, sounds in `audio/`. It shares Homestead's look and engine code and borrows models from Homestead and City. The sources are in `src/expedition/` and are built with `node build.mjs expedition`. They were rebuilt from the shipped bundle (the original project was not available): split into modules, un-minified and named, and checked statement by statement to compile to the same program as the bundle that shipped.
 
 ## Edit a demo
 

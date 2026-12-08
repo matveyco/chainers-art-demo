@@ -130,23 +130,35 @@ ${body.trim()}
   console.log(`built ${path.relative(ROOT, OUT)}: ${jsName} ${kb(js.length)}, ${cssName} ${kb(css.length)}, assets v=${assetsVersion}`);
 }
 
-// ---- Chainers Homestead: a bigger game with its own engine build, nested asset folders and sounds.
-// Sources and assets are copied in from the game's own project; this step only bundles and stamps them.
-//   app.<hash>.js   src/homestead/src/main.js with PlayCanvas bundled in (ES module)
-//   style.<hash>.css  src/homestead/fonts.css (page fonts, back link) + the game's stylesheet
+// ---- Chainers Homestead and Chainers Expedition: bigger games with their own engine build, nested asset folders
+// and sounds. Homestead's sources and assets are copied in from the game's own project; Expedition's sources live
+// here (src/expedition/). This step bundles and stamps them.
+//   app.<hash>.js   src/<slug>/src/main.js with PlayCanvas bundled in (ES module)
+//   style.<hash>.css  src/<slug>/fonts.css (page fonts, back link) + the game's stylesheets
 //   assets/**       models, textures, icons, manifest: requested with ?v=<hash of them all>
 //   audio/*.mp3     outside assets/, so nginx sends them as audio
+const BUNDLED = {
+  homestead: {
+    title: 'Chainers Homestead · Chainers Demos',
+    ogTitle: 'Chainers Homestead',
+    desc: 'Build a cosy homestead in a forest clearing: clear land, farm, give your Chainers orders, send parties to the frontier for loot, automate the work and pack crates for the reward pool. Four seasons, made for phones first.',
+    theme: '#7a4a1f',
+  },
+  expedition: {
+    title: 'Chainers Expedition · Chainers Demos',
+    ogTitle: 'Chainers Expedition',
+    desc: 'A first-person roguelite. Gear up at the outpost, take a job from the board and ride out alone or with a squad of Chainers: hunt beasts across three lands, find shrines and caches, pick a perk every level, light the beacon and hold out until the wagon comes. Seven guns to buy, upgrade and tune. A prototype for mouse and keyboard.',
+    theme: '#343c6d',
+  },
+};
 function walk(dir) {
   return fs.readdirSync(dir, { withFileTypes: true }).sort((x, y) => x.name.localeCompare(y.name))
     .flatMap((e) => (e.isDirectory() ? walk(path.join(dir, e.name)) : e.name.startsWith('.') ? [] : [path.join(dir, e.name)]));
 }
-function buildHomestead() {
-  const slug = 'homestead';
+function buildBundled(slug) {
   const SRC = path.join(ROOT, 'src', slug);
   const OUT = path.join(ROOT, 'site', 'demos', slug);
-  const title = 'Chainers Homestead · Chainers Demos';
-  const ogTitle = 'Chainers Homestead';
-  const desc = 'Build a cosy homestead in a forest clearing: clear land, farm, give your Chainers orders, send parties to the frontier for loot, automate the work and pack crates for the reward pool. Four seasons, made for phones first.';
+  const { title, ogTitle, desc, theme } = BUNDLED[slug];
   for (const f of fs.readdirSync(OUT)) if (/^(app|style)\.[0-9a-f]{10}\.(js|css)$/.test(f)) fs.rmSync(path.join(OUT, f));
 
   const out = esbuild.buildSync({
@@ -176,7 +188,7 @@ function buildHomestead() {
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>${title}</title>
 <meta name="description" content="${desc}">
-<meta name="theme-color" content="#7a4a1f">
+<meta name="theme-color" content="${theme}">
 <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
 <link rel="canonical" href="${SITE_URL}/demos/${slug}/">
 <meta property="og:type" content="website">
@@ -208,7 +220,10 @@ ${body.trim()}
   console.log(`built ${path.relative(ROOT, OUT)}: ${jsName} ${kb(js.length)}, ${cssName} ${kb(css.length)}, ${files.length} asset files ${(bytes / 1048576).toFixed(1)} MB, v=${assetsVersion}`);
 }
 
-const BUILDERS = { ...Object.fromEntries(Object.keys(DEMOS).map((slug) => [slug, () => buildDemo(slug)])), homestead: buildHomestead };
+const BUILDERS = {
+  ...Object.fromEntries(Object.keys(DEMOS).map((slug) => [slug, () => buildDemo(slug)])),
+  ...Object.fromEntries(Object.keys(BUNDLED).map((slug) => [slug, () => buildBundled(slug)])),
+};
 const pick = process.argv.slice(2);
 for (const slug of (pick.length ? pick : Object.keys(BUILDERS))) {
   if (!BUILDERS[slug]) throw new Error('unknown demo: ' + slug);
