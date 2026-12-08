@@ -10,7 +10,7 @@ import { clamp } from '../core/util.js';
 import { PlayerController } from './player.js';
 import { Run } from './run.js';
 import { Hud, keyCap } from './hud.js';
-import { PLAYER, OUTPOST_UNLOCKS, JOBS, ZONES } from './config.js';
+import { PLAYER, OUTPOST_UNLOCKS, JOBS, ZONES, xpToNext } from './config.js';
 import { pc } from '../world/engine.js';
 var MOB_SOUNDS = {
   alert: 'alert',
@@ -113,25 +113,32 @@ class Game {
     // pellets and pierces, a blast, a beam tick, a swing) is summed per beast, then confirmed once: one number per
     // beast, one hit marker, one sound, one flinch.
     const ZONE_RANK = { body: 0, armor: 1, head: 2, weak: 2 };
+    // Hit-marker classes (hud.js): shape first; the strongest class in a volley wins.
+    const MARK_RANK = { body: 0, armor: 1, weak: 2, break: 3, kill: 4, weakkill: 5 };
     let volley = null,
       depth = 0,
       lastSound = -1,
       lastRank = -1;
     const confirm = (entries) => {
       let rank = -1,
-        marker = '',
+        marker = 'body',
+        markRank = -1,
+        landed = 0,
         audible = false,
         big = null;
       for (const e of entries) {
         const kind = e.killed ? 'kill' : e.crit ? 'crit' : e.zone === 'armor' ? 'armor' : '',
-          r = e.killed ? 3 : e.crit ? 2 : e.zone === 'armor' ? 1 : 0;
+          r = e.killed ? 3 : e.crit ? 2 : e.zone === 'armor' ? 1 : 0,
+          cls = e.killed ? (e.crit ? 'weakkill' : 'kill') : e.broke ? 'break' : e.crit ? 'weak' : e.zone === 'armor' ? 'armor' : 'body';
         if (!e.quiet || e.killed || Math.random() < 0.35) {
           hud.number(e.x, e.y + 0.3, e.z, e.dealt, kind, e.mob);
         }
-        if (r > rank) {
-          rank = r;
-          marker = kind;
+        if (r > rank) rank = r;
+        if (MARK_RANK[cls] > markRank) {
+          markRank = MARK_RANK[cls];
+          marker = cls;
         }
+        landed += e.hits || 1;
         audible = audible || !e.quiet || e.killed;
         const mob = e.mob;
         // A flinch you can see, by the share of health this volley took (elites and bosses less).
@@ -145,7 +152,10 @@ class Game {
           big = mob;
         }
       }
-      hud.hitmarker(marker);
+      // Pellet guns: one marker per pull, its ticks as long as the share of pellets that landed.
+      const gun = arsenal.W,
+        pellets = gun && gun.pellets > 1 && !entries.some((e) => e.blast) ? gun.pellets : 0;
+      hud.hitmarker(marker, pellets ? { pellets: landed, of: pellets } : null);
       // One sound per volley; a weaker one inside 30 ms of a stronger one is dropped (pellets, direct hit + blast).
       const now = this.time;
       if (audible && !(now - lastSound < 0.03 && rank <= lastRank)) {
@@ -192,10 +202,14 @@ class Game {
         this.run.dmgDone += dealt;
       }
       const entry = volley && volley.get(mob);
+      // This hit broke an armour plate (mobs.damage breaks it before it reports the hit).
+      const broke = zone === 'armor' && !!hit.part && hit.part.alive === false;
       if (entry) {
         entry.dealt += dealt;
+        entry.hits++;
         entry.killed = entry.killed || killed;
         entry.crit = entry.crit || crit;
+        entry.broke = entry.broke || broke;
         entry.quiet = entry.quiet && !!hit.quiet;
         if ((ZONE_RANK[zone] || 0) > (ZONE_RANK[entry.zone] || 0)) entry.zone = zone;
         return;
@@ -206,6 +220,9 @@ class Game {
         zone,
         killed,
         crit,
+        broke,
+        hits: 1,
+        blast: !!hit.blast,
         quiet: !!hit.quiet,
         x: hit.x ?? mob.x,
         y: hit.y ?? mob.y + 1,
@@ -233,8 +250,23 @@ class Game {
       }
     };
     mobs.cb.kill = (mob, hit, centre) => {
-      if (this.run) {
-        this.run.onKill(mob, hit, centre);
+      const run = this.run,
+        mine = !!hit && hit.owner === player;
+      // Experience this kill paid, for the kill line under the crosshair.
+      const xpTotal = () => {
+        let total = run.xp;
+        for (let level = 1; level < run.level; level++) total += xpToNext(level);
+        return total;
+      };
+      const before = run && mine ? xpTotal() : 0;
+      if (run) {
+        run.onKill(mob, hit, centre);
+      }
+      if (mine && !mob.def.nest && mob.tag !== 'nest') {
+        hud.killLine(mob.alpha ? `Pack leader · ${mob.def.name}` : mob.def.name, {
+          xp: run ? xpTotal() - before : 0,
+          weak: hit.zone === 'weak' || hit.zone === 'head',
+        });
       }
       // The player's own kills are confirmed by the kill thump already; others are heard where they fall.
       if (!hit || hit.owner !== player) {
@@ -338,12 +370,15 @@ class Game {
       mobs.hear(x, z, 60);
     };
     player.cb.hurt = (amount, angle, kind, hpLost) => {
-      hud.hurt(angle, !hpLost);
+      hud.hurt(angle, !hpLost, amount, kind);
       sfx.play('hurt', {
         vol: clamp(amount / 30, 0.4, 1),
       });
     };
-    player.cb.shieldBreak = () => sfx.play('shield_break');
+    player.cb.shieldBreak = () => {
+      sfx.play('shield_break');
+      hud.shieldBreak();
+    };
     player.cb.die = () => {
       const stand = this.run && this.run.supports && this.run.supports.stand,
         saved = stand && stand.left > 0;
@@ -402,7 +437,10 @@ class Game {
     arsenal.cb.impact = (surface, x, y, z) => sfx.at('imp_' + surface, x, z, 0.9);
     arsenal.cb.beam = (on) => sfx.hum(on);
     fx.onTink = (x, y, z) => sfx.at('shell', x, z, 0.5);
-    arsenal.cb.dry = () => sfx.play('dry');
+    arsenal.cb.dry = () => {
+      sfx.play('dry');
+      hud.dry();
+    };
     arsenal.cb.swap = () => sfx.play('swap');
     arsenal.cb.melee = () => sfx.play('melee');
     arsenal.cb.sfx = (sound, x, z) => (x === void 0 ? sfx.play(sound) : sfx.at(sound, x, z, 1));
@@ -542,7 +580,8 @@ class Game {
       ev.preventDefault();
       return;
     }
-    if ((ev.code === 'KeyP' || ev.code === 'Tab') && !panels.open && this.mode !== 'boot' && this.mode !== 'loading') {
+    // Tab is the tactical overlay now (update); P and Esc pause.
+    if (ev.code === 'KeyP' && !panels.open && this.mode !== 'boot' && this.mode !== 'loading') {
       panels.show('pause');
       ev.preventDefault();
     }
@@ -660,6 +699,7 @@ class Game {
       squad.clear();
       this.hud.boss(null);
       this.hud.tgtMob = null;
+      this.hud.aim(null);
       this._keepers(null);
       this.run = null;
       this.offer = null;
@@ -994,9 +1034,11 @@ class Game {
     squad.clear();
     this._keepers(null);
     this.hud.tgtMob = null;
+    this.hud.aim(null);
     seasons.set(zone.look, true);
     level.buildMission(offer);
     this.run = new Run(this, offer, plan);
+    this.hud.prepMap(); // the Tab map is drawn here, behind the march card, not on the first Tab press
     player.stats = meta.stats();
     player.reset();
     player.place(level.spawn.x, level.spawn.z, level.spawn.yaw);
@@ -1281,15 +1323,23 @@ class Game {
       sfx.listener(player.pos.x, player.pos.z, player.yaw);
       this._lookT = (this._lookT || 0) - step;
       if (this._lookT <= 0) {
-        this._lookT = 0.1;
+        // 20 times a second: the exact ray under the crosshair (reticle state), then a padded one for the target bar.
+        this._lookT = 0.05;
         const eye = player.eyePos(this._eye || (this._eye = new pc.Vec3())),
           dir = player.aim(this._dir || (this._dir = new pc.Vec3())),
-          hit = mobs.rayHit(eye.x, eye.y, eye.z, dir.x, dir.y, dir.z, 70, 0.35);
+          exact = mobs.rayHit(eye.x, eye.y, eye.z, dir.x, dir.y, dir.z, 160, 0);
+        if (exact && !this.level.solids.ray(eye.x, eye.y, eye.z, dir.x, dir.y, dir.z, exact.t, 'shot')) {
+          hud.aim(exact.mob, exact.zone, exact.t);
+        } else {
+          hud.aim(null);
+        }
+        const hit = mobs.rayHit(eye.x, eye.y, eye.z, dir.x, dir.y, dir.z, 70, 0.35);
         hud.target(hit && !hit.mob.def.boss && this.level.solids.sees(eye.x, eye.y, eye.z, hit.x, hit.y, hit.z) ? hit.mob : null);
       }
       this._tips();
     }
     if (this.mode === 'outpost') this._outpostTick(dt);
+    this._tactical();
     hud.frame(dt);
     input.endFrame();
   }
@@ -1319,6 +1369,19 @@ class Game {
     }
     this._tutBanner();
     this._payouts();
+  }
+  // Tab overlay: held (default) or toggled (settings.tabToggle); in a mission, over the running game.
+  _tactical() {
+    const input = this.input,
+      can = this.mode === 'mission' && !!this.run && !this.run.over && !this.panels.open && input.live;
+    if (!can) {
+      this._tacOn = false;
+    } else if (this.meta.s.settings.tabToggle) {
+      if (input.pressed('map')) this._tacOn = !this._tacOn;
+    } else {
+      this._tacOn = !!input.down.map;
+    }
+    this.hud.tactical(this._tacOn, !this.meta.s.settings.tabToggle);
   }
   _actors() {
     const list = this._act || (this._act = []);

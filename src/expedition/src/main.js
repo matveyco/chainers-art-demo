@@ -38,6 +38,7 @@ import { InputManager } from './fps/input.js';
 import './ui/style.css';
 import './fps/fps.css';
 import './fps/menus.css';
+import './fps/hud.css';
 var canvas = document.getElementById('app');
 var engine = new FpsEngine(canvas);
 var sfx = new AudioManager();
