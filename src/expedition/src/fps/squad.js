@@ -5,6 +5,7 @@ import { SQUAD_ROLES, SQUAD_RULES, RECRUIT_NAMES, WOUNDS } from './config.js';
 import { weaponStats } from './arsenal.js';
 var DEG2RAD_squad = Math.PI / 180;
 var tmpMuzzle = new pc.Vec3();
+var tmpDanger = { x: 0, z: 0 };
 var tmpAimPoint = new pc.Vec3();
 class SquadMate {
   constructor(squad, chainer, slot, temp = false) {
@@ -165,12 +166,24 @@ class SquadMate {
     if (this.thinkT <= 0) {
       this.thinkT = 0.35 + Math.random() * 0.2;
       let best = null,
-        bestD2 = role.range * role.range,
+        bestD2 = 1 / 0,
         marked = this.squad.mark;
+      const playerTarget = game.hud && game.hud.tgtMob && game.hud.tgtMob.alive ? game.hud.tgtMob : null;
       for (const mob of mobs.list) {
         if (!mob.alive || mob.state === 'idle') continue;
+        // Support, not replace: the player's target first, then what goes for the player or for
+        // this mate, or comes close to the player; the rest of the field is the player's to take.
+        const players = mob === playerTarget || mob === marked || mob.lastHurtBy === player,
+          threat =
+            players ||
+            mob.target === player ||
+            mob.target === this ||
+            (mob.x - player.pos.x) ** 2 + (mob.z - player.pos.z) ** 2 < SQUAD_RULES.guard * SQUAD_RULES.guard;
+        if (!threat) continue;
+        const range = this._range(mob);
         let d2 = (mob.x - this.pos.x) ** 2 + (mob.z - this.pos.z) ** 2;
-        if (mob === marked) {
+        if (d2 > range * range) continue;
+        if (players) {
           d2 *= 0.25;
         }
         if (d2 < bestD2 && level.solids.sees(this.pos.x, this.pos.y + 1.5, this.pos.z, mob.x, mob.y + mob.def.size[1] * 0.6, mob.z)) {
@@ -197,12 +210,16 @@ class SquadMate {
     } else if (target && playerDist < SQUAD_RULES.leash) {
       const targetDist = Math.hypot(target.x - this.pos.x, target.z - this.pos.z),
         dirX = (target.x - this.pos.x) / (targetDist || 1),
-        dirZ = (target.z - this.pos.z) / (targetDist || 1);
-      if (targetDist < role.keep * 0.7) {
+        dirZ = (target.z - this.pos.z) / (targetDist || 1),
+        // Outside an elite's or boss's slam, whatever the role likes (the Breacher's 4 m included).
+        slamKeep = mobs.slamKeep ? mobs.slamKeep(target, SQUAD_RULES.slamSpare) : 0,
+        keep = Math.max(role.keep, slamKeep),
+        range = this._range(target);
+      if (targetDist < (slamKeep > role.keep ? slamKeep : keep * 0.7)) {
         goalX = this.pos.x - dirX * 4;
         goalZ = this.pos.z - dirZ * 4;
         speed = 6;
-      } else if (targetDist > role.range * 0.85 && !holding) {
+      } else if (targetDist > range * 0.85 && !holding) {
         goalX = target.x;
         goalZ = target.z;
         speed = 6;
@@ -223,6 +240,15 @@ class SquadMate {
       goalZ = player.pos.z + Math.cos(angle) * spacing * -1;
       const gap = Math.hypot(goalX - this.pos.x, goalZ - this.pos.z);
       speed = gap > 9 ? 9.4 : gap > 2.2 ? Math.max(4.2, player.speed * 1.02) : 0;
+    }
+    // A telegraph on the ground (slam or leap ring, shells about to land, a beam or charge lining
+    // up): step out of it before anything else.
+    const danger = !player.dead && mobs.dangerAt ? mobs.dangerAt(this.pos.x, this.pos.z, this.radius + 0.6, tmpDanger) : null;
+    if (danger) {
+      const len = Math.hypot(danger.x, danger.z) || 1;
+      goalX = this.pos.x + (danger.x / len) * (len + 2);
+      goalZ = this.pos.z + (danger.z / len) * (len + 2);
+      speed = 7.5;
     }
     speed *= role.speedK || 1;
     let moveX = goalX - this.pos.x,
@@ -287,36 +313,52 @@ class SquadMate {
       }
     }
   }
+  // How far this mate shoots at a beast: its role's range, and far enough to fight an elite or boss
+  // from outside its slam.
+  _range(mob) {
+    const keep = this.g.mobs.slamKeep ? this.g.mobs.slamKeep(mob, SQUAD_RULES.slamSpare) : 0;
+    return Math.max(this.role.range, keep ? keep + 4 : 0);
+  }
+  // Hero damage against an easy camp: the squad backs the player up rather than clearing it alone.
+  _easyK() {
+    const plan = this.g.run && this.g.run.plan;
+    if (!plan || !plan.enemy || !plan.power) return 1;
+    return clamp(SQUAD_RULES.easy / (plan.power / plan.enemy), SQUAD_RULES.easyMin, 1);
+  }
   _shoot(mob) {
     let game = this.g,
       weapon = this.W,
       role = this.role,
       stats = game.player.stats,
       muzzle = this.muzzle ? this.muzzle.getPosition() : tmpMuzzle.set(this.pos.x, this.pos.y + 1.45, this.pos.z),
-      aim = game.mobs.aimPoint(mob, tmpAimPoint),
+      // Centre mass: mates land solid hits, the player lands the crits (a mate's head or sore hit is
+      // a lucky one, and pays less than the player's).
+      aim = game.mobs.centre(mob, tmpAimPoint),
       dist = Math.hypot(aim.x - muzzle.x, aim.y - muzzle.y, aim.z - muzzle.z),
       spread = 0.035 * dist,
       tx = aim.x + (Math.random() - 0.5) * spread,
-      ty = aim.y - 0.2 + (Math.random() - 0.5) * spread,
+      ty = aim.y + (Math.random() - 0.5) * spread,
       tz = aim.z + (Math.random() - 0.5) * spread,
       dx = tx - muzzle.x,
       dy = ty - muzzle.y,
       dz = tz - muzzle.z,
       len = Math.hypot(dx, dy, dz) || 1,
       pellets = weapon.pellets || 1,
+      reachMax = this._range(mob) + 10,
       x = null;
     for (let i = 0; i < pellets; i++) {
       const dirX = dx / len + (Math.random() - 0.5) * (pellets > 1 ? 0.12 : 0.01),
         dirY = dy / len + (Math.random() - 0.5) * (pellets > 1 ? 0.08 : 0.01),
         dirZ = dz / len + (Math.random() - 0.5) * (pellets > 1 ? 0.12 : 0.01),
-        wallHit = game.level.solids.ray(muzzle.x, muzzle.y, muzzle.z, dirX, dirY, dirZ, role.range + 10, 'shot'),
-        mobHit = game.mobs.rayHit(muzzle.x, muzzle.y, muzzle.z, dirX, dirY, dirZ, wallHit ? wallHit.t : role.range + 10),
-        reach = mobHit ? mobHit.t : wallHit ? wallHit.t : role.range + 10;
+        wallHit = game.level.solids.ray(muzzle.x, muzzle.y, muzzle.z, dirX, dirY, dirZ, reachMax, 'shot'),
+        mobHit = game.mobs.rayHit(muzzle.x, muzzle.y, muzzle.z, dirX, dirY, dirZ, wallHit ? wallHit.t : reachMax),
+        reach = mobHit ? mobHit.t : wallHit ? wallHit.t : reachMax;
       if (mobHit) {
-        game.mobs.damage(mobHit.mob, weapon.dmg * role.dmgK * stats.squadDmg * this.powerK, {
+        game.mobs.damage(mobHit.mob, weapon.dmg * role.dmgK * stats.squadDmg * this.powerK * this._easyK(), {
           zone: mobHit.zone === 'head' || mobHit.zone === 'weak' ? mobHit.zone : 'body',
           part: mobHit.part,
-          headK: 1.5,
+          headK: 1.25,
+          weakK: 0.5,
           x: mobHit.x,
           y: mobHit.y,
           z: mobHit.z,

@@ -1715,6 +1715,14 @@ var SQUAD_ROLES = {
 };
 var SQUAD_RULES = {
   max: 3,
+  // Mates support the player and do not replace him: they take on the player's target, beasts that
+  // go for the player or for them, and beasts within `guard` m of the player; they keep out of an
+  // elite's or boss's slam (its radius + `slamSpare` m) and step out of telegraphs.
+  guard: 8,
+  slamSpare: 1,
+  // Hero damage when the squad far outguns the camp: x clamp(easy / (power / enemy), easyMin, 1).
+  easy: 1.5,
+  easyMin: 0.4,
   // seconds of holding E to get a downed hero up
   revive: 3.2,
   follow: 5.5,

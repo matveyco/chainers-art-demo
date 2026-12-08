@@ -478,6 +478,8 @@ class Mobs {
     this.onHitReact = null;
     this.flow = null;
     this.flowT = 0;
+    // Where shells and globs in flight will land ({ x, z, r, until }): telegraphs the squad reads.
+    this.landing = [];
     // The one result object of rayHit: copy what you need before the next call.
     this._hit = {
       mob: null,
@@ -528,6 +530,7 @@ class Mobs {
       }
     }
     this.corpses.length = 0;
+    this.landing.length = 0;
     this.flow = null;
   }
   get alive() {
@@ -1697,6 +1700,92 @@ class Mobs {
         }
       }
     }
+  }
+  // The way out of every telegraphed attack covering (x, z), `pad` m wide (an actor's radius plus
+  // room): a slam ring or fuse winding up, a leap's landing ring, shells and globs about to land,
+  // a beam or a charge lining up. Returns a push { x, z } (direction times depth) or null.
+  dangerAt(x, z, pad = 0.9, out = { x: 0, z: 0 }) {
+    let px = 0,
+      pz = 0,
+      hit = false;
+    const circle = (cx, cz, r) => {
+      const dx = x - cx,
+        dz = z - cz,
+        d = Math.hypot(dx, dz),
+        depth = r + pad - d;
+      if (depth <= 0) return;
+      hit = true;
+      const k = d > 1e-3 ? depth / d : depth;
+      px += d > 1e-3 ? dx * k : k;
+      pz += d > 1e-3 ? dz * k : 0;
+    };
+    const line = (ax, az, bx, bz, w) => {
+      const lx = bx - ax,
+        lz = bz - az,
+        len2 = lx * lx + lz * lz || 1,
+        f = clamp(((x - ax) * lx + (z - az) * lz) / len2, 0, 1),
+        cx = ax + lx * f,
+        cz = az + lz * f;
+      if (f <= 0) return;
+      const dx = x - cx,
+        dz = z - cz,
+        d = Math.hypot(dx, dz),
+        depth = w + pad - d;
+      if (depth <= 0) return;
+      hit = true;
+      // Step out sideways, on the side already taken (or the left of the line).
+      const len = Math.sqrt(len2),
+        sx = d > 1e-3 ? dx / d : -lz / len,
+        sz = d > 1e-3 ? dz / d : lx / len;
+      px += sx * depth;
+      pz += sz * depth;
+    };
+    for (let i = this.landing.length - 1; i >= 0; i--) {
+      const spot = this.landing[i];
+      if (spot.until < this.time) {
+        this.landing.splice(i, 1);
+        continue;
+      }
+      circle(spot.x, spot.z, spot.r);
+    }
+    for (const mob of this.list) {
+      if (!mob.alive || !mob.atk) continue;
+      const atk = mob.atk;
+      if (mob.state === 'windup') {
+        if (atk.kind === 'slam') circle(mob.x, mob.z, mob.slamR || atk.radius);
+        else if (atk.kind === 'burst') circle(mob.x, mob.z, atk.radius);
+        else if (atk.kind === 'leap') circle(mob.aimX, mob.aimZ, atk.radius);
+        else if (atk.kind === 'beam' && mob.beamX !== undefined) {
+          const dx = mob.beamX - mob.x,
+            dz = mob.beamZ - mob.z,
+            l = Math.hypot(dx, dz) || 1;
+          line(mob.x, mob.z, mob.x + (dx / l) * (atk.reach + 20), mob.z + (dz / l) * (atk.reach + 20), 0.55);
+        } else if (atk.kind === 'charge') {
+          const dx = mob.aimX - mob.x,
+            dz = mob.aimZ - mob.z,
+            l = Math.hypot(dx, dz) || 1;
+          line(mob.x, mob.z, mob.x + (dx / l) * atk.speed * atk.time, mob.z + (dz / l) * atk.speed * atk.time, mob.r);
+        }
+      } else if (mob.state === 'attack' && atk.kind === 'leap' && mob.landX !== undefined) {
+        circle(mob.landX, mob.landZ, atk.radius);
+      } else if (mob.state === 'attack' && atk.kind === 'charge') {
+        line(mob.x, mob.z, mob.x + mob.dirX * atk.speed, mob.z + mob.dirZ * atk.speed, mob.r);
+      }
+    }
+    if (!hit) return null;
+    out.x = px;
+    out.z = pz;
+    return out;
+  }
+  // How far an actor keeps from a beast it fights so its slam never reaches: the slam's radius
+  // plus `spare` for elites and bosses, 0 for the rest.
+  slamKeep(mob, spare = 1) {
+    if (!mob.def.elite && !mob.def.boss) return 0;
+    let r = 0;
+    for (const atk of mob.def.attacks) {
+      if (atk.kind === 'slam') r = Math.max(r, atk.radius);
+    }
+    return r ? r + spare : 0;
   }
   nearest(x, z, range, filter = null) {
     let best = null,
@@ -2905,6 +2994,7 @@ class Mobs {
         life: flight + 1.5,
         from: mob,
       });
+      this.landing.push({ x: landX, z: landZ, r: atk.radius, until: this.time + flight + 0.1 });
       this.fx.ring(landX, landY + 0.08, landZ, atk.radius + 0.38, (atk.radius + 0.38) * 0.2, {
         color: '#ff5a2e',
         life: flight,
