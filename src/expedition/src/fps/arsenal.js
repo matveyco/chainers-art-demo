@@ -180,12 +180,15 @@ var VIEW_FIT = {
   revolver: { hip: [0.15, -0.15, -0.52], turn: [10, 3, -4], ads: [0, -0.03, -0.16], adsTurn: [0, 6, 0] },
   nailer: { hip: [0.16, -0.17, -0.58], turn: [12, 3, -3] },
   shotgun: { hip: [0.2, -0.218, -0.58], turn: [5, 3, -3], ads: [0, -0.045, -0.3], adsTurn: [0, 5, 0] },
-  rifle: { hip: [0.19, -0.2, -0.62], turn: [8, 2, -3] },
+  // higher and tipped muzzle-down about the grip, so the right hand shows on the grip under the scope
+  rifle: { hip: [0.19, -0.135, -0.54], turn: [7, -4, -3] },
   caster: { hip: [0.205, -0.225, -0.72], turn: [5, 3, -3] },
   launcher: { hip: [0.22, -0.262, -0.7], turn: [5, 3, -3] },
   arc: { hip: [0.235, -0.232, -0.6], turn: [1, 3, -3] },
 };
 var NO_OFFSET = [0, 0, 0];
+// First-person sleeve colour against the Chainer's shirt (the third-person body keeps the full colour).
+var SLEEVE_SHADE = 0.75;
 // Muzzle flash size per gun (the heavies flash big) and per rendered frame: [overall, cross / cone length,
 // cone width]. The shot frame is the biggest; after it the hot gas pushes out and thins.
 var FLASH_SIZE = { revolver: 1.2, nailer: 0.85, shotgun: 2.0, rifle: 1.5, launcher: 1.75 };
@@ -323,6 +326,9 @@ class ViewModel {
                   ? colors.skinDark
                   : colors.skin;
           tinted.diffuse = new pc.Color().fromString(color);
+          // The sleeve and its cuff sit in the gun's shadow, nearest the eye: a step darker than the shirt, so the
+          // hands and the gun lead the eye (cuff = shirt x 0.7 from Game, then this).
+          if (matName.startsWith('tint_sleeve') || matName.startsWith('tint_cuff')) tinted.diffuse.mulScalar(SLEEVE_SHADE);
           tinted.gloss = 0.1;
           tinted.update();
           meshInstance.material = tinted;
