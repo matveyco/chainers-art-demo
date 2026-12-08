@@ -617,7 +617,11 @@ class DecalLayer {
     const [ux, uy, uz] = mark.u,
       [vx, vy, vz] = mark.v,
       col = cell % 4,
-      row = (cell / 4) | 0;
+      row = (cell / 4) | 0,
+      // v runs down the image unless the texture was flipped on upload
+      flip = !!(this.atlas && this.atlas.flipY),
+      vTop = flip ? 1 - row / 4 : row / 4,
+      vBottom = flip ? 1 - (row + 1) / 4 : (row + 1) / 4;
     this._corners(
       quad,
       mark.x + ux * ou + vx * ov,
@@ -627,9 +631,9 @@ class DecalLayer {
       [(vx * sv) / 2, (vy * sv) / 2, (vz * sv) / 2],
       mark.n,
       col / 4,
-      1 - (row + 1) / 4,
+      vBottom,
       (col + 1) / 4,
-      1 - row / 4,
+      vTop,
       rgb,
     );
   }

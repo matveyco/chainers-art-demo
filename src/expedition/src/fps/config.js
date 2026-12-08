@@ -119,20 +119,21 @@ function recoilPattern(keys) {
   Targets at level 1 / threat 1 (wolf 70 hp, boar 170 hp with a ×2.4 rump, bear 520 hp elite); TTK counts the
   intervals between the shots needed, reloads included when the magazine runs out. Checked by tools/tests/ttk.mjs.
   - Peacemaker (sidearm, 38 / ×2.0 head, 200 rpm): wolf 2 body or 1 head (0.30 s / instant); boar 5 body or 3 head
-    (1.2 s / 0.6 s); bear 14 body ≈ 6 s with two reloads. A precise tapper: 0.12° first shot standing still, the
-    cone opens fast when it is spammed, so the reward is for paced head shots.
+    (1.2 s / 0.6 s); bear 14 body ≈ 6.9 s with two reloads, 7 head ≈ 3.3 s. A precise tapper: 0.12° first shot
+    standing still, the cone opens fast when it is spammed, so the reward is for paced head shots.
   - Nailer (13 / ×1.8, 750 rpm, 40): wolf 6 (0.40 s), boar 14 (1.0 s), bear 40 = one magazine (3.1 s). The pattern
     climbs ~5° in the first 10 nails, then swings right, left, right: learn it or burst-fire (3–5 nails, 0.25 s gap
     resets bloom and pattern).
-  - Boomstick (10 × 14, 170 rpm, 2 shells): wolf 1 shell within 8 m; boar 2 shells (0.35 s); bear 4 shells ≈ 2.5 s
-    with one reload. Pellets fly in a fixed ring pattern (centre, inner ring, outer ring) turned at random, so damage
-    at a given range is consistent; one marker, one number, one shove per shell.
+  - Boomstick (10 × 17, 170 rpm, 2 shells; counted with 8 of 10 pellets landing): wolf 1 shell within 8 m; boar
+    2 shells (0.35 s), 1 if every pellet lands point blank; bear 4 shells ≈ 2.8 s with one reload. Pellets fly
+    in a fixed ring pattern (centre, inner ring, outer ring) turned at random, so damage at a given range is
+    consistent; one marker, one number, one shove per shell.
   - Longshot (130 / ×2.6, 52 rpm, bolt): wolf 1; boar 2 body, 1 head or rump; bear 4 body / 2 head (≈ 3.5 s).
     Hip-fired it is a shotgun of one (1.2° still, +5° walking); scoped and still it is 0.05°.
   - Shard Caster (30 + 14 blast, 330 rpm): wolf 2 bolts (0.18 s), boar 4 (0.55 s), bear 12 (2.0 s). Bolts start at
     the eye when the muzzle is behind cover, and live for range / speed.
-  - Thumper (150 + 150 blast, lob): wolf 1, boar 1 direct, bear 2 direct (1.8 s incl. the reload). The jar is aimed
-    ballistically, so it lands on the crosshair at any range it can reach.
+  - Thumper (150 + 150 blast, lob): wolf 1, boar 1 direct, bear 2 direct (1.8 s: the reload is the cycle). The jar
+    is aimed ballistically, so it lands on the crosshair at any range it can reach.
   - Arc Coil (95/s beam, chains ×0.6): wolf 0.75 s, boar 1.8 s, bear 5.5 s alone, but every tick also chains to three
     more beasts; it pays for crowds, not for a single big target.
   Upgrades add 14 % damage per level (WEAPON_UPGRADE); threat scales beast health up to ×2.4.
@@ -275,7 +276,7 @@ var WEAPONS = {
     model: 'gun_shotgun',
     slot: 'main',
     kind: 'bullet',
-    dmg: 14,
+    dmg: 17,
     pellets: 10,
     head: 1.5,
     rpm: 170,

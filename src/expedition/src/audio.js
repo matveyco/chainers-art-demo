@@ -362,11 +362,16 @@ class AudioManager {
     const [band, snapDur, snapGain] = layers.snap;
     this._band(snapDur, snapGain * base, band * rate, 1.4, 0, 0, 0);
   }
-  // The arc's continuous hum while the beam is on.
+  // The arc's continuous hum while the beam is on. Call with true every frame; it fades out by itself when the
+  // calls stop (a pause, a panel), or at once with false.
   hum(on) {
     const c = this._ctx();
     if (!c) {
       return;
+    }
+    clearTimeout(this._humKeep);
+    if (on) {
+      this._humKeep = setTimeout(() => this.hum(false), 150);
     }
     if (on && !this._hum && this._on && c.state === 'running') {
       const g = c.createGain(),

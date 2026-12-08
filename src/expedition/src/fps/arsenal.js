@@ -1040,7 +1040,7 @@ class Arsenal {
     // Kill splats on the ground under the beasts that died to this pull.
     for (const mob of this._killed) {
       const groundY = this.level.heightAt ? this.level.heightAt(mob.x, mob.z) : mob.y;
-      fx.decal && fx.decal('splat', mob.x, groundY, mob.z, 0, 1, 0, Math.max(0.6, mob.r * 1.6), mob.colors);
+      fx.decal && fx.decal('splat', mob.x, groundY, mob.z, 0, 1, 0, clamp(mob.r * 0.9, 0.4, 1.1), mob.colors);
     }
     // ---- feel: everything starts on this frame
     const doubleK = rounds > 1 ? 1.5 : 1;
@@ -1441,8 +1441,9 @@ class Arsenal {
       this._reload(weapon);
     }
   }
+  // The hum is kept alive every frame the beam is on, so it also stops when the game pauses mid-beam.
   _setBeam(on) {
-    if (this._beamSound !== on) {
+    if (on || this._beamSound) {
       this._beamSound = on;
       if (this.cb.beam) this.cb.beam(on);
     }
