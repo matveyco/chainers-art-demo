@@ -421,12 +421,20 @@ class Level {
         };
         this._mark(x, z, 3);
       };
-    addStation('board', 'op_board', 0, -10, 0, 'Expedition board', 'Choose an expedition');
+    // The outpost is the Scout Lodge's yard: the old board is its map table, the squad tent the hero hall.
+    addStation('map', 'op_board', 0, -10, 0, 'Map table', 'Open the world map');
     addStation('gunsmith', 'op_gunsmith', -10.5, -5, 68, 'Gunsmith', 'Buy and tune guns');
     addStation('supply', 'op_supply', 10.5, -5, -68, 'Quartermaster', 'Buy supplies');
-    addStation('tent', 'op_tent', -10.5, 6.5, 122, 'Squad tent', 'Choose who comes along');
+    addStation('heroes', 'op_tent', -10.5, 6.5, 122, 'Hero hall', 'Your heroes');
     addStation('forge', 'op_forge', 10.5, 6.5, -122, 'Shard forge', 'Make yourself tougher');
+    addStation('hospital', 'camp_tent', -13.5, -11, 51, 'Field hospital', 'Treat the wounded');
+    addStation('pool', 'fp_shrine', 13.5, -11, -51, 'Reward Pool', 'Put in Relics');
+    addStation('muster', 'barricade', -7.5, 13.5, 151, 'Muster post', 'Recruit troops');
     this.stations = stations;
+    // the muster post's flag and the hospital's lanterns
+    this.put('poi_flag', -9.3, 14.6, { yaw: 151, batch: false });
+    this.put('decor_lantern', -11.6, -13.4, { batch: false });
+    this.put('decor_lantern', -15.6, -8.8, { batch: false });
     this.put('decor_campfire', 0, 0, {
       batch: false,
     });
@@ -449,7 +457,6 @@ class Level {
     this.put('fp_crate_ammo', 5.4, -8.2, {
       yaw: 30,
     });
-    this.put('fp_barrel', -6.5, 10.5, {});
     this.put('fp_crate', 6.8, 11, {
       yaw: 40,
     });

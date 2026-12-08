@@ -1,5 +1,7 @@
 import { mulberry32, clamp, lerp } from '../core/util.js';
-import { ZONES, JOBS, THREAT, MOBS, PLAYER, SOLO_BONUS, xpToNext, PERKS } from './config.js';
+import { ZONES, JOBS, THREAT, MOBS, PLAYER, SOLO_BONUS, xpToNext, PERKS, SUPPORTS, WOUNDS, TROOP_ORDER, tierK } from './config.js';
+import { lossShare } from './meta.js';
+import { pc } from '../world/engine.js';
 var TAU3 = Math.PI * 2;
 // Game seconds the level-up panel waits after a boss kill: the 2.4 s buckle, the collapse and
 // a beat to see the pieces fall.
@@ -31,9 +33,12 @@ var PICKUPS = {
   },
 };
 class Run {
-  constructor(game, offer) {
+  // offer: the camp as the mission generator wants it (meta.offerFor). plan: the squad sent (meta.plan), or null
+  // when a script starts a mission without one.
+  constructor(game, offer, plan = null) {
     this.g = game;
     this.offer = offer;
+    this.plan = plan;
     this.zone = ZONES[offer.zone];
     this.def = JOBS[offer.type];
     this.threat = offer.threat;
@@ -65,11 +70,62 @@ class Run {
     this.target = null;
     this.prisoner = null;
     this.downT = 0;
-    this.revives = 2;
     this.combo = 0;
     this.comboT = 0;
     this.bestCombo = 0;
     this.banner = null;
+    // fight stats for the result card
+    this.shots = 0;
+    this.hits = 0;
+    this.headHits = 0;
+    this.weakHits = 0;
+    this.headKills = 0;
+    this.volleyKills = 0;
+    // what moves the wounded count (WOUNDS): events with their share and a line for the result's cause
+    this.events = [];
+    this.woundAdd = 0;
+    this._initLoop();
+  }
+  // The squad's side of the mission: the camp, the supports the troops buy and the live wounded estimate.
+  // These are the fields of the data contract the HUD reads (game.run.camp / supports / wounded / heroes).
+  _initLoop() {
+    const plan = this.plan,
+      meta = this.g.meta,
+      info = this.offer.camp ? meta.campInfo(this.offer.camp) : null;
+    this.info = info;
+    this.camp = info ? { id: info.id, name: info.name, level: info.level, tier: info.tier, power: info.power } : null;
+    this.baseLoss = plan ? lossShare(plan.power, plan.enemy, true) : 0;
+    const troops = plan ? plan.count : 0;
+    this.supports = troops
+      ? {
+          stand: { left: plan.stands, total: plan.stands },
+          volley: { left: plan.volleys, total: plan.volleys, called: false },
+          haul: { carried: 0, cap: plan.haulCap },
+        }
+      : null;
+    this.wounded = {
+      count: 0,
+      byType: { inf: 0, arc: 0, cav: 0 },
+      forecast: plan ? plan.about : 0,
+    };
+    this._woundT = 0;
+  }
+  get stepIndex() {
+    return this.step;
+  }
+  // The hero squad mates as the HUD wants them.
+  get heroes() {
+    const player = this.g.player;
+    return this.g.squad.heroes.map((mate) => ({
+      id: mate.heroId,
+      name: mate.name,
+      cls: mate.cls,
+      hp: Math.max(0, Math.round(mate.hp)),
+      maxHp: mate.maxHp,
+      down: mate.down,
+      bleed: mate.down && !mate.out ? Math.max(0, mate.bleed) : 0,
+      dist: Math.round(Math.hypot(mate.pos.x - player.pos.x, mate.pos.z - player.pos.z)),
+    }));
   }
   start() {
     const game = this.g,
@@ -155,7 +211,7 @@ class Run {
     level.root.find((node) => node.name === 'fp_crate' && node.solid).forEach((node) => this._crate(node));
     level.root.find((node) => node.name === 'fp_crate_ammo' && node.solid && !node._ammo).forEach((node) => this._ammoCrate(node, null));
     this._goalMarks();
-    this.say(this.def.verb, `${this.zone.name} \xB7 threat ${'\u25CF'.repeat(threat)}`);
+    this.say(this.def.verb, this.camp ? `${this.camp.name} \xB7 Level ${this.camp.level} \xB7 ${this.zone.name}` : this.zone.name);
     mobs.cb.intro = (mob) => this._intro(mob);
   }
   // An elite, alpha or boss has seen you: its name on the banner (the roar comes from the mob).
@@ -668,6 +724,8 @@ class Run {
       threat = this.threat,
       mobDef = mob.def;
     this.kills++;
+    if (hit && hit.weapon === 'volley') this.volleyKills++;
+    if (hit && hit.owner === game.player && (hit.zone === 'head' || hit.zone === 'weak')) this.headKills++;
     const credited = !hit || !hit.self;
     if (credited) {
       this.combo++;
@@ -961,7 +1019,8 @@ class Run {
         once: true,
         fn: () => {
           this.beacon.lit = true;
-          this.holdT = THREAT.holdout[this.threat];
+          // an all-rider squad and Brann's Forced march shorten the hold-out
+          this.holdT = THREAT.holdout[this.threat] * (this.plan ? this.plan.holdK : 1);
           this.waveT = 2.5;
           this.wave = 0;
           this.lastWave = false;
@@ -1199,21 +1258,17 @@ class Run {
     }
     if (player.dead) {
       this.downT += dt;
-      if (game.squad.reviver(dt) === 'done') {
-        player.dead = false;
-        player.hp = player.stats.hp * 0.4;
-        player.invuln = 2.5;
-        player.downed = 0;
-        this.downT = 0;
-        this.revives--;
-        game.hud.toast('Back on your feet', 'good');
-        game.sfx.play('revive');
-      } else {
-        if (this.downT > (game.squad.canRevive() && this.revives > 0 ? 14 : 2.2)) {
-          this.end(false);
+      const stand = this.supports && this.supports.stand;
+      if (stand && stand.left > 0) {
+        if (Math.random() < dt * 10) {
+          game.fx.burst('heal', player.pos.x, player.pos.y + 0.6, player.pos.z, 1, 1, { radius: 0.5 });
         }
+        if (this.downT >= SUPPORTS.stand.down) this._standUp();
+      } else if (this.downT > 2.2) {
+        this.end(false);
       }
     }
+    this._loop(dt);
     if (this.combo > 0) {
       this.comboT -= dt;
       if (this.comboT <= 0) {
@@ -1235,10 +1290,189 @@ class Run {
     };
     this.g.hud.banner(title, sub);
   }
+  // ---- The squad's side: stands, the volley, the haul, the wounded ----
+  // Every 5 Infantry are one stand: they carry you back up (Rook's Shield wall and Tor's Hold the line add health).
+  _standUp() {
+    const game = this.g,
+      player = game.player,
+      stand = this.supports.stand;
+    stand.left--;
+    player.dead = false;
+    player.hp = player.stats.hp * Math.min(1, SUPPORTS.stand.hp * tierK(this.plan.tier) * this.plan.standK);
+    player.invuln = SUPPORTS.stand.invuln;
+    player.downed = 0;
+    this.downT = 0;
+    this._event('stand', WOUNDS.stand, 'a stand used');
+    game.hud.toast(
+      stand.left
+        ? `The Infantry carry you back up \xB7 ${stand.left} ${stand.left === 1 ? 'stand' : 'stands'} left`
+        : 'The Infantry carry you back up \xB7 that was the last stand',
+      'good',
+    );
+    game.sfx.play('revive');
+    game.fx.burst('heal', player.pos.x, player.pos.y + 1, player.pos.z, 16, 1.2, { radius: 0.6 });
+    if (game.hud.supportUsed) game.hud.supportUsed('stand');
+  }
+  // Every 5 Archers are one volley, called with the ping key on a spot: a marker, a whistle, then arrows rain there.
+  // Returns false when there is no volley to call (the ping then marks a beast for the heroes, as before).
+  callVolley() {
+    const game = this.g,
+      volley = this.supports && this.supports.volley;
+    if (!volley || !volley.total || this.over) return false;
+    if (volley.called) return true;
+    if (volley.left <= 0) return false;
+    const player = game.player,
+      eye = player.eyePos(new pc.Vec3()),
+      dir = player.aim(new pc.Vec3()),
+      mobHit = game.mobs.rayHit(eye.x, eye.y, eye.z, dir.x, dir.y, dir.z, 90, 0.6),
+      wallHit = game.level.solids.ray(eye.x, eye.y, eye.z, dir.x, dir.y, dir.z, 90, 'shot'),
+      reach = mobHit ? mobHit.t : wallHit ? wallHit.t : 40,
+      x = eye.x + dir.x * reach,
+      z = eye.z + dir.z * reach;
+    if (Math.hypot(x - player.pos.x, z - player.pos.z) < 5) {
+      game.hud.toast('Aim further away to call the volley', 'warn');
+      return true;
+    }
+    if (mobHit) game.squad.mark = mobHit.mob;
+    volley.left--;
+    volley.called = true;
+    const V = SUPPORTS.volley,
+      y = game.level.heightAt(x, z),
+      dmg = V.dmg * game.mobs.scale.hp * this.plan.volleyK;
+    this.volleyAt = { x: x, z: z, t: this.time + V.delay };
+    this.marks.push({ kind: 'goal', x: x, z: z, y: 1.2, label: 'Volley', until: this.time + V.delay + V.pulses * V.gap });
+    game.fx.ring(x, y + 0.15, z, V.radius, V.radius * 0.96, { color: '#f2a93b', life: V.delay, width: 0.3 });
+    game.fx.ring(x, y + 0.15, z, 0.4, V.radius, { color: '#ff5636', life: V.delay, width: 0.14 });
+    game.sfx.play('whoosh', { vol: 0.8 });
+    game.hud.toast(`Volley called \xB7 ${volley.left} left`, 'good');
+    if (game.hud.supportUsed) game.hud.supportUsed('volley');
+    game.fx.later(V.delay * 0.5, () => game.sfx.at('whoosh', x, z, 1));
+    for (let i = 0; i < V.pulses; i++) {
+      game.fx.later(V.delay + i * V.gap, () => {
+        if (game.run !== this) return;
+        if (i === V.pulses - 1) {
+          volley.called = false;
+          this.volleyAt = null;
+        }
+        if (this.over) return;
+        for (let j = 0; j < 14; j++) {
+          const ang = Math.random() * TAU3,
+            r = Math.sqrt(Math.random()) * V.radius,
+            ax = x + Math.sin(ang) * r,
+            az = z + Math.cos(ang) * r,
+            ay = game.level.heightAt(ax, az);
+          game.fx.tracer(ax - 3, ay + 26, az - 2, ax, ay, az, '#e6dcc0', 0.035, 120, 4);
+          if (j % 3 === 0) game.fx.burst('dust', ax, ay + 0.1, az, 2, 0.7);
+        }
+        game.sfx.at('spit', x, z, 0.9);
+        game.mobs.blast(x, y + 0.8, z, V.radius, dmg, { owner: game.player, weapon: 'volley', knock: 1.5 });
+      });
+    }
+    return true;
+  }
+  onMateDown(mate) {
+    if (mate.heroId) this._event('down', WOUNDS.heroDown, `${mate.name} went down`);
+  }
+  onMateOut(mate) {
+    if (mate.heroId) this._event('out', WOUNDS.leftDown, `${mate.name} left down`);
+  }
+  _event(kind, share, line) {
+    this.events.push({ kind: kind, line: line, t: this.time });
+    this.woundAdd += share;
+  }
+  // How far the job is: the stash is loaded and clean play pulls the wounded to the floor as the steps go by.
+  get progress() {
+    return clamp(this.step / Math.max(1, this.steps.length - 1), 0, 1);
+  }
+  // City's loss share moved by what happened: events push it up, a clean fight pulls it to the floor.
+  woundShare(won = true) {
+    if (!won) return WOUNDS.defeat;
+    if (!this.events.length) {
+      return WOUNDS.min + (Math.max(WOUNDS.min, this.baseLoss) - WOUNDS.min) * (1 - this.progress);
+    }
+    return clamp(this.baseLoss + this.woundAdd, WOUNDS.min, WOUNDS.max);
+  }
+  _woundCounts(share) {
+    const byType = { inf: 0, arc: 0, cav: 0 };
+    let count = 0;
+    for (const type of TROOP_ORDER) {
+      const sent = this.plan ? this.plan.troops[type] : 0;
+      byType[type] = Math.min(sent, Math.round(sent * share));
+      count += byType[type];
+    }
+    return { count: count, byType: byType };
+  }
+  _loop(dt) {
+    const game = this.g,
+      supports = this.supports;
+    if (!this.plan) return;
+    // beasts reaching the beacon during the hold-out
+    if (this.steps[this.step] === 'Hold out') {
+      for (const mob of game.mobs.list) {
+        if (!mob.alive || mob._breach || mob.tag === 'nest') continue;
+        if (Math.hypot(mob.x - this.beacon.x, mob.z - this.beacon.z) < WOUNDS.breachR) {
+          mob._breach = true;
+          this._event('breach', WOUNDS.breach, 'beasts at the beacon');
+          if (this.time - (this._breachSaid ?? -9) > 6) {
+            this._breachSaid = this.time;
+            game.hud.toast('Beasts at the beacon: the troops take the hits', 'warn');
+          }
+        }
+      }
+    }
+    if (supports) {
+      supports.haul.carried = Math.round(Math.min(supports.haul.cap, this.info ? this.info.stash : 0) * this.progress);
+    }
+    // the live estimate, a few times a second
+    if ((this._woundT -= dt) > 0) return;
+    this._woundT = 0.25;
+    const now = this._woundCounts(this.woundShare(true)),
+      live = this.wounded;
+    for (const type of TROOP_ORDER) {
+      if (now.byType[type] > live.byType[type] && game.hud.woundedPlus) game.hud.woundedPlus(type);
+    }
+    live.count = now.count;
+    live.byType = now.byType;
+  }
+  // Wounded for the settlement: the live share, City's 60 % on a defeat, and City's first-win script (somebody is
+  // always wounded, so the hospital has a patient).
+  finalWounds(won) {
+    const result = this._woundCounts(this.woundShare(won));
+    if (won && this.plan && !this.g.meta.s.wins && !result.count) {
+      const type = TROOP_ORDER.find((t) => this.plan.troops[t] > 1);
+      if (type) {
+        result.byType[type] = 1;
+        result.count = 1;
+        this.events.push({ kind: 'first', line: 'the first fight is never clean' });
+      }
+    }
+    return result;
+  }
+  // The causes, grouped, for the result card ("one stand used, Brann left down").
+  causes() {
+    const groups = new Map();
+    for (const event of this.events) {
+      const key = event.kind === 'down' || event.kind === 'out' ? event.line : event.kind,
+        prev = groups.get(key);
+      groups.set(key, { line: event.line, n: (prev ? prev.n : 0) + 1, kind: event.kind });
+    }
+    return [...groups.values()].map((group) =>
+      group.kind === 'stand'
+        ? `${group.n === 1 ? 'one stand' : group.n + ' stands'} used`
+        : group.kind === 'breach'
+          ? `${group.n} ${group.n === 1 ? 'beast' : 'beasts'} at the beacon`
+          : group.line,
+    );
+  }
   end(won) {
     if (!this.over) {
+      if (won) {
+        this.step = this.steps.length - 1;
+        if (this.supports) this._loop(0);
+      }
       this.over = {
         won: won,
+        wounded: this.finalWounds(won),
       };
       for (const pickup of this.pickups) {
         pickup.e.destroy();

@@ -1,7 +1,8 @@
 import { pc, walkTree, ent } from '../world/engine.js';
 import { ChainerAvatar, makeLook } from '../world/avatar.js';
 import { lerp, clamp } from '../core/util.js';
-import { SQUAD_ROLES, WEAPONS, SQUAD_RULES, RECRUIT_NAMES } from './config.js';
+import { SQUAD_ROLES, SQUAD_RULES, RECRUIT_NAMES, WOUNDS } from './config.js';
+import { weaponStats } from './arsenal.js';
 var DEG2RAD_squad = Math.PI / 180;
 var tmpMuzzle = new pc.Vec3();
 var tmpAimPoint = new pc.Vec3();
@@ -15,17 +16,24 @@ class SquadMate {
     this.temp = temp;
     this.driver = 'ai';
     this.name = chainer.name;
-    this.role = SQUAD_ROLES[chainer.role] || SQUAD_ROLES.rifle;
+    this.role = SQUAD_ROLES[chainer.role] || SQUAD_ROLES.scout;
     this.roleId = chainer.role;
+    // A hero: City's id and class; `k` is the hero's power factor (rarity, level, stars) on health and damage.
+    this.heroId = chainer.hero ? chainer.id : null;
+    this.cls = chainer.cls || null;
+    this.powerK = chainer.k || 1;
     this.isPlayer = false;
     this.radius = 0.4;
     this.height = 1.9;
     this.pos = new pc.Vec3();
     this.vel = new pc.Vec3();
-    this.maxHp = Math.round(this.role.hp * (1 + (chainer.lvl - 1) * 0.12));
+    this.maxHp = Math.round(this.role.hp * this.powerK);
     this.hp = this.maxHp;
     this.alive = true;
     this.down = false;
+    // seconds left before a downed mate bleeds out and stays down until the wagon (`out`)
+    this.bleed = 0;
+    this.out = false;
     this.caged = false;
     this.yaw = 0;
     this.target = null;
@@ -33,16 +41,13 @@ class SquadMate {
     this.burst = 0;
     this.cd = 0;
     this.rest = 0;
-    this.healT = 6;
     this.stuck = 0;
     this.reviveK = 0;
     this.av = new ChainerAvatar(game.engine, chainer, {});
     game.level.root.addChild(this.av.entity);
     this.look = makeLook(chainer);
-    const weapon = {
-      ...WEAPONS[this.role.weapon],
-      id: this.role.weapon,
-    };
+    // The gun at the hero's level of it (meta.mateFor), so damage follows the upgrades rather than the raw table.
+    const weapon = weaponStats(this.role.weapon, chainer.gunLvl || 1, chainer.tune || null, null);
     this.W = weapon;
     const hand = this.av.body.findByName('Hand_Right');
     if (hand && game.engine.hasModel(weapon.model)) {
@@ -92,15 +97,18 @@ class SquadMate {
           ((this.hp = 0),
           (this.alive = false),
           (this.down = true),
+          (this.bleed = WOUNDS.bleed),
           this.av.play('sit'),
           this.g.hud.toast(`${this.name} is down! Get them up`, 'warn'),
           this.g.sfx.play('mate_down'),
+          this.g.run && this.g.run.onMateDown(this),
           this.squad._downUse(this)),
         dmg);
   }
   revive() {
     this.alive = true;
     this.down = false;
+    this.bleed = 0;
     this.hp = this.maxHp * 0.5;
     this.av.play('idle');
     this.g.fx.burst('heal', this.pos.x, this.pos.y + 1, this.pos.z, 16, 1.2, {
@@ -141,6 +149,13 @@ class SquadMate {
       return;
     }
     if (!this.alive) {
+      // Bleeding out: at zero the mate stays down; the troops carry them to the wagon.
+      if (this.down && !this.out && this.bleed > 0 && (this.bleed -= dt) <= 0) {
+        this.bleed = 0;
+        this.out = true;
+        game.hud.toast(`${this.name} is out of the fight: the troops carry them to the wagon`, 'warn');
+        if (game.run) game.run.onMateOut(this);
+      }
       this._sync();
       return;
     }
@@ -174,10 +189,11 @@ class SquadMate {
       speed = 0,
       playerDist = Math.hypot(player.pos.x - this.pos.x, player.pos.z - this.pos.z),
       holding = this.squad.order === 'hold' && this.holdAt;
-    if (player.dead && this.squad.canRevive()) {
+    if (player.dead) {
+      // the troops carry you back up; the heroes cover you meanwhile
       goalX = player.pos.x;
       goalZ = player.pos.z;
-      speed = playerDist > 1.6 ? 7.5 : 0;
+      speed = playerDist > 2.6 ? 7.5 : 0;
     } else if (target && playerDist < SQUAD_RULES.leash) {
       const targetDist = Math.hypot(target.x - this.pos.x, target.z - this.pos.z),
         dirX = (target.x - this.pos.x) / (targetDist || 1),
@@ -270,16 +286,6 @@ class SquadMate {
         this._shoot(target);
       }
     }
-    if (role.heals && ((this.healT -= dt), this.healT <= 0 && player.hp < player.stats.hp * 0.65 && playerDist < 12 && !player.dead)) {
-      this.healT = role.heals[1];
-      const healed = player.heal(role.heals[0]);
-      game.fx.bolt(this.pos.x, this.pos.y + 1.4, this.pos.z, player.pos.x, player.pos.y + 1.1, player.pos.z, '#9fe08a', 0.06, 0.3, 0.2);
-      game.fx.burst('heal', player.pos.x, player.pos.y + 1, player.pos.z, 12, 1.1, {
-        radius: 0.5,
-      });
-      game.hud.toast(`${this.name} patched you up  +${Math.round(healed)}`, 'good');
-      game.sfx.play('heal');
-    }
   }
   _shoot(mob) {
     let game = this.g,
@@ -307,7 +313,7 @@ class SquadMate {
         mobHit = game.mobs.rayHit(muzzle.x, muzzle.y, muzzle.z, dirX, dirY, dirZ, wallHit ? wallHit.t : role.range + 10),
         reach = mobHit ? mobHit.t : wallHit ? wallHit.t : role.range + 10;
       if (mobHit) {
-        game.mobs.damage(mobHit.mob, weapon.dmg * role.dmgK * stats.squadDmg * (1 + (this.chainer.lvl - 1) * 0.1), {
+        game.mobs.damage(mobHit.mob, weapon.dmg * role.dmgK * stats.squadDmg * this.powerK, {
           zone: mobHit.zone === 'head' || mobHit.zone === 'weak' ? mobHit.zone : 'body',
           part: mobHit.part,
           headK: 1.5,
@@ -385,7 +391,6 @@ class Squad {
     };
     this.order = 'follow';
     this.mark = null;
-    this.reviveT = 0;
   }
   get count() {
     return this.mates.filter((mate) => !mate.caged).length;
@@ -439,20 +444,9 @@ class Squad {
       }
     });
   }
-  canRevive() {
-    return this.standing.length > 0;
-  }
-  reviver(dt) {
-    const player = this.g.player,
-      helper = this.standing.find((mate) => Math.hypot(mate.pos.x - player.pos.x, mate.pos.z - player.pos.z) < 2.4);
-    return !helper || this.g.run.revives <= 0
-      ? ((this.reviveT = 0), null)
-      : ((this.reviveT += dt),
-        Math.random() < dt * 10 &&
-          this.g.fx.burst('heal', player.pos.x, player.pos.y + 0.6, player.pos.z, 1, 1, {
-            radius: 0.5,
-          }),
-        this.reviveT >= SQUAD_RULES.revive ? ((this.reviveT = 0), 'done') : helper);
+  // The heroes in the field (not a freed prisoner).
+  get heroes() {
+    return this.mates.filter((mate) => mate.heroId);
   }
   _downUse(mate) {
     const run = this.g.run;
@@ -471,7 +465,7 @@ class Squad {
           z: mate.pos.z,
           y: 2,
         },
-        can: () => (mate.down ? null : 'x'),
+        can: () => (mate.down && !mate.out ? null : 'x'),
         fn: () => {
           mate.revive();
           this.g.hud.toast(`${mate.name} is back up`, 'good');
