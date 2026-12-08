@@ -324,5 +324,71 @@ for (const how of ['dead', 'frozen']) {
   check('sprint is free again after the spray', w.arsenal.blockSprint === false);
 }
 
+// ADS lines the sight up: at ads = 1 the gun sits exactly at its ADS pose (no hip turn, no leftover kick or sway),
+// also when the gun was swapped in mid-reload or mid-beam.
+{
+  const adsPose = (w) => {
+    const view = w.arsenal.view,
+      p = view.holder.getLocalPosition(),
+      e = view.holder.getLocalEulerAngles(),
+      off = Math.hypot(p.x - view.adsPos.x, p.y - view.adsPos.y, p.z - view.adsPos.z),
+      turn = Math.max(...[e.x, e.y, e.z].map((a) => Math.abs(((a + 540) % 360) - 180)));
+    return { off, turn };
+  };
+  const aimed = (w, label) => {
+    w.input.down.aim = true;
+    w.run(1, 1 / 60);
+    const { off, turn } = adsPose(w);
+    check(`${label}: aimed gun sits on its sight line`, w.arsenal.ads === 1 && off < 0.002 && turn < 0.3, `${(off * 1000).toFixed(2)} mm, ${turn.toFixed(2)} deg`);
+    w.input.down.aim = false;
+    w.run(0.5, 1 / 60);
+  };
+  for (const id of ['revolver', 'nailer', 'shotgun', 'rifle', 'caster', 'launcher', 'arc']) {
+    const w = await makeWorld({ weapon: id });
+    w.ready();
+    aimed(w, id);
+  }
+  {
+    const w = await makeWorld({ weapon: 'nailer', free: false });
+    w.ready();
+    w.input.down.fire = true;
+    w.run(0.3, 1 / 60);
+    w.input.down.fire = false;
+    w.input.press('reload');
+    w.run(0.4, 1 / 60);
+    const midReload = w.arsenal.state === 'reload';
+    w.input.press('slot1');
+    w.run(1, 1 / 60);
+    check('swap out of a reload', midReload && w.arsenal.id === 'revolver');
+    aimed(w, 'revolver swapped in mid-reload');
+  }
+  {
+    const w = await makeWorld({ weapon: 'arc' });
+    w.ready();
+    w.input.down.fire = true;
+    w.run(0.8, 1 / 60);
+    const midBeam = w.arsenal.beamOn || w.arsenal.charge > 0 || w.log.shots.length > 0;
+    w.input.press('slot1');
+    w.run(0.1, 1 / 60);
+    w.input.down.fire = false;
+    w.run(1, 1 / 60);
+    check('swap out of a beam', midBeam && w.arsenal.id === 'revolver');
+    aimed(w, 'revolver swapped in mid-beam');
+  }
+}
+// The kick of an aimed shot never brings the gun into the near plane: at most ADS_KICK_ROOM (3 cm) behind the ADS
+// pose (the shotgun's sight is only 15 cm from the eye).
+for (const id of ['shotgun', 'revolver', 'rifle', 'launcher']) {
+  const w = await makeWorld({ weapon: id });
+  w.ready();
+  w.input.down.aim = true;
+  w.run(1, 1 / 60);
+  const view = w.arsenal.view;
+  let worst = -Infinity;
+  w.input.press('fire');
+  w.run(0.4, 1 / 60, () => (worst = Math.max(worst, view.holder.getLocalPosition().z - view.adsPos.z)));
+  check(`${id}: aimed kick stays clear of the eye`, w.log.shots.length === 1 && worst <= 0.0301, `${(worst * 100).toFixed(1)} cm back`);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

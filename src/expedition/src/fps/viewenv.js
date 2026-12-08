@@ -108,10 +108,18 @@ function metalOf(name) {
   const h = hex[1].toLowerCase();
   return IRON.has(h) ? 'iron' : BRASS.has(h) ? 'brass' : null;
 }
-// [metalness, gloss (= 1 - roughness), albedo lift]. Dark iron (#2f3134) as a metal would reflect 3 % of its
-// surroundings and read black, so its metal copy is lifted to a mid steel; the baked shade (COLOR_0) and the
-// tile texture still darken it in the creases.
-var LOOK = { iron: [0.85, 0.65, 1.6], brass: [0.7, 0.58, 1.1] };
+// [metalness, gloss (= 1 - roughness), albedo lift]. The painted contrast of dark body against light worn edges
+// is the look: only the darkest irons get a small lift (so they do not reflect to pure black), the steels and
+// edge-wear greys keep their painted value exactly.
+var LOOK = { iron: [0.85, 0.65, 1], brass: [0.7, 0.58, 1] };
+var DARK_IRON = new Set(['2f3134', '4a4c50', '3a3d44', '3d3a37']);
+var DARK_LIFT = 1.15;
+function liftOf(name, kind) {
+  if (kind !== 'iron') return viewLook.look[kind][2];
+  if (/^(caster_iron|iron_worn)/.test(name)) return DARK_LIFT;
+  const hex = /#([0-9a-f]{6})/i.exec(name);
+  return hex && DARK_IRON.has(hex[1].toLowerCase()) ? DARK_LIFT : viewLook.look.iron[2];
+}
 
 // Switch for comparisons (__fps.arsenal.viewLook.metal = false, then re-equip).
 var viewLook = {
@@ -141,7 +149,7 @@ function metalMaterials(app, root) {
           m.metalness = look[0];
           m.gloss = look[1];
           // lift in linear light, keeping the hue
-          const lift = look[2],
+          const lift = liftOf(src.name, kind),
             c = src.diffuse;
           m.diffuse = new pc.Color(Math.min(1, c.r * lift), Math.min(1, c.g * lift), Math.min(1, c.b * lift));
           m.glossInvert = false;

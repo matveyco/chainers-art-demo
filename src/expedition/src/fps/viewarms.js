@@ -136,6 +136,15 @@ var HOLDS = {
     },
   },
 };
+// Forearm swings per gun and side ([about Z, about X] in degrees, see attachArms): on the long guns the left
+// sleeve otherwise runs as a slab from the lower left corner up to the fore-end. Tuned by eye at the hip camera.
+var SWING = {
+  shotgun_l: [-6, -22],
+  rifle_l: [-6, -22],
+  caster_l: [-6, -22],
+  launcher_l: [-6, -22],
+  arc_l: [-6, -22],
+};
 var KEYS = ['hand', 'index1', 'index2', 'mitt1', 'mitt2', 'thumb1', 'thumb2'];
 var nodeName = (key, side) => (key === 'hand' ? 'hand_' + side : key.slice(0, -1) + '_' + side + key.slice(-1));
 var quat = (a) => new pc.Quat(a[0], a[1], a[2], a[3]);
@@ -176,6 +185,24 @@ function attachArms(engine, weaponId, gunRoot, gripL) {
       node.setLocalRotation(held);
       pose[key] = { n: node, q: held };
     }
+    // The forearm swung about the wrist (the hand stays where the hold put it): degrees about the arm root's
+    // Z (elbow in from the left) then X (elbow down), so the sleeve enters from the bottom of the screen.
+    const swing = table.swing || SWING[weaponId + '_' + side],
+      forearm = nodes['forearm_' + side],
+      wrist = nodes['wrist_' + side];
+    if (swing && forearm && wrist && pose.hand) {
+      const rf = forearm.getLocalRotation().clone(),
+        q = new pc.Quat().setFromEulerAngles(swing[1], 0, swing[0]),
+        rn = new pc.Quat().mul2(q, rf),
+        w = rf.transformVector(wrist.getLocalPosition(), new pc.Vec3()).add(forearm.getLocalPosition()),
+        e = rn.transformVector(wrist.getLocalPosition(), new pc.Vec3());
+      forearm.setLocalRotation(rn);
+      forearm.setLocalPosition(w.sub(e));
+      // hand' = rn^-1 * rf * hand (the wrist node has no rotation of its own)
+      const hand = rn.clone().invert().mul(rf).mul(pose.hand.q);
+      pose.hand.n.setLocalRotation(hand);
+      pose.hand.q = hand;
+    }
     arms[side] = { root, rest: root.getLocalPosition().clone(), pose };
   }
   // The trigger finger: the hold and the hold with the pull, blended by the trigger amount.
@@ -202,4 +229,4 @@ function poseTrigger(arms, k) {
   }
 }
 
-export { HOLDS, attachArms, poseTrigger };
+export { HOLDS, SWING, attachArms, poseTrigger };

@@ -1,7 +1,7 @@
 import { pc, ent, walkTree } from '../world/engine.js';
 import { clamp, lerp, easeOutBack } from '../core/util.js';
 import { WEAPONS, WEAPON_UPGRADE, VIEW, PLAYER } from './config.js';
-import { attachArms, poseTrigger } from './viewarms.js';
+import { SWING as ARM_SWING, attachArms, poseTrigger } from './viewarms.js';
 import { metalMaterials, viewLook } from './viewenv.js';
 
 // Live stats of one gun: the table entry, its tuning from level 3, upgrade level and the player's perks.
@@ -173,10 +173,14 @@ var VIEW_FIT = {
   nailer: { hip: [0.16, -0.17, -0.58], turn: [12, 3, -3] },
   shotgun: { hip: [0.16, -0.17, -0.58], turn: [10, 3, -3] },
   rifle: { hip: [0.19, -0.2, -0.62], turn: [8, 2, -3] },
-  caster: { hip: [0.15, -0.17, -0.66], turn: [8, 3, -3] },
-  launcher: { hip: [0.17, -0.19, -0.64], turn: [12, 3, -3] },
+  caster: { hip: [0.14, -0.17, -0.74], turn: [14, 3, -3] },
+  launcher: { hip: [0.16, -0.19, -0.7], turn: [14, 3, -3] },
   arc: { hip: [0.16, -0.17, -0.6], turn: [12, 3, -3] },
 };
+// The screen shape VIEW_FIT is framed for (width / height).
+var HIP_ASPECT = 16 / 9;
+// How far (metres) the kick may push an aimed gun back towards the eye from its ADS position.
+var ADS_KICK_ROOM = 0.03;
 var partTravel = (weaponId, part) =>
   VIEW_PART_TRAVEL[weaponId] && VIEW_PART_TRAVEL[weaponId][part] !== void 0
     ? VIEW_PART_TRAVEL[weaponId][part]
@@ -412,7 +416,7 @@ class ViewModel {
   }
   // The painted flash (textures/muzzle.png, 4 frames of 64 px): a front star facing back down the barrel (frames 0
   // and 1, rolled in 90 degree steps) and two crossed side cones along the barrel (frames 2 and 3, u = 0 at the
-  // muzzle). Additive and unlit on the view-model layer, so it cannot be hidden by the gun; the frames are picked
+  // muzzle). Alpha-tested and unlit on the view-model layer, drawn over the gun; the frames are picked
   // at random on every shot (see Arsenal._animate).
   _buildFlashCards(sheet) {
     sheet.addressU = pc.ADDRESS_CLAMP_TO_EDGE;
@@ -435,6 +439,11 @@ class ViewModel {
         m.opacityMap = sheet;
         m.opacityMapChannel = 'a';
         m.alphaTest = 0.5;
+        // Drawn over the gun: no depth test, and in the layer's transparent pass (after the opaque gun and hands),
+        // so an aimed nailer or the launcher's tube cannot hide its own flash.
+        m.blendType = pc.BLEND_NORMAL;
+        m.depthTest = false;
+        m.depthWrite = false;
         m.cull = pc.CULLFACE_NONE;
         m.update();
         return m;
@@ -656,6 +665,8 @@ class Arsenal {
     this.casings = new CasingPool(engine, fx);
     // Live-tunable from the console (__fps.arsenal.viewFit.<gun>.hip / .turn).
     this.viewFit = VIEW_FIT;
+    // ... and the left forearm swings (__fps.arsenal.armSwing.<gun>_l = [z, x], then re-equip).
+    this.armSwing = ARM_SWING;
     this.viewLook = viewLook;
   }
   setColors(colors) {
@@ -1265,13 +1276,15 @@ class Arsenal {
     const aim = player.aim(tmpAim);
     if (weapon.kind === 'bullet') {
       const heavy = weapon.pellets > 1 || weapon.id === 'rifle';
-      fx.burst('muzzle', muzzle.x, muzzle.y, muzzle.z, heavy ? 10 : 5, heavy ? 1.6 : 1.1, {
+      // Through the scope the muzzle sits at the eye: its voxel burst and puff would fill the zoomed view as big
+      // pale blocks, so a scoped shot shows only the flash light and the scope kick.
+      if (!this.scoped) fx.burst('muzzle', muzzle.x, muzzle.y, muzzle.z, heavy ? 10 : 5, heavy ? 1.6 : 1.1, {
         dir: [aim.x, aim.y, aim.z],
         angle: 24,
         flat: true,
       });
       // An automatic leaves a thin wisp now and then; a full puff every shot would pile up over the target.
-      if (!weapon.auto || Math.random() < 0.35) {
+      if (!this.scoped && (!weapon.auto || Math.random() < 0.35)) {
         fx.burst('gunsmoke', muzzle.x + aim.x * 0.3, muzzle.y + aim.y * 0.3 + 0.03, muzzle.z + aim.z * 0.3, heavy ? 5 : weapon.auto ? 1 : 3, heavy ? 2 : weapon.auto ? 0.8 : 1.5, {
           dir: [aim.x * 0.5, aim.y * 0.5 + 0.6, aim.z * 0.5],
           angle: 28,
@@ -2031,10 +2044,15 @@ class Arsenal {
       bobPhase = player.bobT;
     const fit = VIEW_FIT[weapon.id] || VIEW_FIT.default,
       fitK = 1 - this.ads;
-    let hip = fit.hip || weapon.hip || VIEW.hip,
-      x = lerp(hip[0], view.adsPos.x, this.ads),
+    // VIEW_FIT is framed for a 16:9 screen. Narrower screens (4:3, portrait windows) see less to each side at the
+    // same depth: bring the gun in towards the centre and a little further out, so the scope and stock stay on screen.
+    const device = this.engine.app && this.engine.app.graphicsDevice,
+      aspect = device && device.height > 0 ? device.width / device.height : HIP_ASPECT,
+      narrow = clamp(aspect / HIP_ASPECT, 0.6, 1),
+      hip = fit.hip || weapon.hip || VIEW.hip;
+    let x = lerp(hip[0] * narrow, view.adsPos.x, this.ads),
       posY = lerp(hip[1], view.adsPos.y, this.ads),
-      posZ = lerp(hip[2], view.adsPos.z, this.ads),
+      posZ = lerp(hip[2] * (1 + (1 - narrow) * 0.5), view.adsPos.z, this.ads),
       pitch = fit.turn[1] * fitK,
       yaw = fit.turn[0] * fitK,
       roll = fit.turn[2] * fitK;
@@ -2049,8 +2067,13 @@ class Arsenal {
     pitch += sway.y.x * lerp(1, 0.25, this.ads);
     roll -= sway.x.x * 0.8 * hipK + player.roll * 0.8;
     // Kick: back, up, a roll and a twitch sideways, all at full size on the shot frame.
-    posZ += kick.z.x;
-    posY += kick.z.x * 0.18;
+    // Aimed, the gun sits a hand's width from the eye (the shotgun's sight is only 15 cm out): the push back is
+    // a third of the hip kick and never brings the sight closer than ADS_KICK_ROOM, so nothing reaches the near
+    // plane on the shot frame.
+    const kickZ = kick.z.x * lerp(1, 0.3, this.ads);
+    posZ += kickZ;
+    posY += kickZ * 0.18;
+    if (this.ads > 0) posZ = Math.min(posZ, view.adsPos.z + ADS_KICK_ROOM + (1 - this.ads) * 0.5);
     pitch += kick.p.x * lerp(1, 0.4, this.ads);
     roll += kick.r.x;
     yaw += kick.y.x;
