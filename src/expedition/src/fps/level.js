@@ -26,12 +26,25 @@ var PROP_COLLIDERS = {
   ruin_wall: ['box', 'stone', 0.94],
   ruin_pillar: ['cyl', 0.55, 3.2, 'stone'],
   trail_cairn: ['cyl', 0.6, 1.4, 'stone'],
-  camp_tent: ['box', 'wood', 0.8],
-  wagon: ['box', 'wood', 0.85],
-  pack_mule: ['cyl', 0.7, 1.5, 'wood'],
+  // a sloped canvas: land on it and slip off
+  camp_tent: ['box', 'wood', 0.8, { walk: false }],
+  // Boxes in the model's frame (scale 1): [centre x, centre z, half x, half z, top, walkable].
+  // The wagon is a mule (+z) in harness and a cart: you can stand on the bed and on the crates,
+  // never on the mule. The pack mule is its body from tail to muzzle, packs included.
+  wagon: [
+    'parts',
+    'wood',
+    [
+      [0, -0.85, 0.74, 0.96, 1.09, true],
+      [0, -0.62, 0.6, 0.52, 1.95, true],
+      [0, 0.9, 0.4, 0.94, 1.9, false],
+    ],
+  ],
+  pack_mule: ['parts', 'wood', [[0, 0.01, 0.45, 0.88, 1.9, false]]],
   well: ['cyl', 1, 1.2, 'stone'],
-  fence_a: ['box', 'wood', 1],
-  fence_b: ['box', 'wood', 1],
+  // open rail fences block walking only: shots and eyes pass between and over the rails
+  fence_a: ['box', 'wood', 1, { shot: false, sight: false }],
+  fence_b: ['box', 'wood', 1, { shot: false, sight: false }],
   fence_pillar: ['cyl', 0.35, 1.5, 'stone'],
   wall_straight: ['box', 'wood', 1],
   wall_post: ['cyl', 0.4, 3.4, 'wood'],
@@ -226,6 +239,9 @@ class Level {
       return null;
     }
     let solid;
+    if (collider[0] === 'parts') {
+      return this._partSolids(entity, model, x, y, z, yaw, scale, opts, collider);
+    }
     if (collider[0] === 'cyl') {
       const r = collider[1] * scale;
       solid = {
@@ -266,10 +282,41 @@ class Level {
     // blocks line of sight when it stands more than 0.8 m above its base (as before y0 followed
     // the slope)
     solid.sight = solid.y1 - y > 0.8;
+    // per-model overrides (walk, shot, sight)
+    if (collider[0] === 'box' && collider[3]) Object.assign(solid, collider[3]);
     solid.ref = opts.ref || null;
     solid.model = model;
     solid.e = entity;
     return this.solids.add(solid);
+  }
+  // A prop made of several boxes (PROP_COLLIDERS 'parts'). The first is entity.solid, all of them
+  // are entity.solids.
+  _partSolids(entity, model, x, y, z, yaw, scale, opts, collider) {
+    const yawRad = (yaw * Math.PI) / 180,
+      cos = Math.cos(yawRad),
+      sin = Math.sin(yawRad),
+      tall = opts.tall || 1;
+    entity.solids = collider[2].map(([offX, offZ, hx, hz, top, walk]) => {
+      const solid = {
+        kind: 'box',
+        x: x + offX * scale * cos + offZ * scale * sin,
+        z: z - offX * scale * sin + offZ * scale * cos,
+        hx: hx * scale,
+        hz: hz * scale,
+        c: cos,
+        s: -sin,
+        y1: y + top * scale * tall,
+        surf: collider[1],
+        walk: walk,
+        sight: top * scale * tall > 0.8,
+        ref: opts.ref || null,
+        model: model,
+        e: entity,
+      };
+      solid.y0 = this._bottom(solid.x, solid.z, solid.hx, solid.hz, cos, -sin, y, opts);
+      return this.solids.add(solid);
+    });
+    return entity.solids[0];
   }
   // Bottom of a collider: 0.5 m under the lowest ground below its footprint (centre, corners and
   // edge midpoints), so on a slope nothing can pass under its downhill side.
@@ -347,6 +394,10 @@ class Level {
     if (root.solid) {
       this.solids.remove(root.solid);
       root.solid = null;
+    }
+    if (root.solids) {
+      for (const solid of root.solids) this.solids.remove(solid);
+      root.solids = null;
     }
   }
   _mark(x, z, radius) {
