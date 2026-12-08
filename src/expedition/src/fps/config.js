@@ -502,21 +502,21 @@ var MOBS = {
         kind: 'quill',
         dmg: 11,
         reach: 34,
-        min: 5,
+        min: 3,
         windup: 0.7,
         cool: 2.8,
         count: 3,
         gap: 0.14,
         speed: 30,
       },
-      // Close-range answer: a tail swipe instead of a free kill inside quill range.
+      // Close-range answer: a tail swipe that reaches past the quills' minimum (no dead band).
       {
         kind: 'bite',
         dmg: 12,
-        reach: 2.2,
+        reach: 2.8,
         windup: 0.55,
         cool: 1.8,
-        lunge: 2,
+        lunge: 3,
       },
     ],
     pack: [1, 2],
@@ -646,7 +646,7 @@ var MOBS = {
         kind: 'spit',
         dmg: 16,
         reach: 30,
-        min: 4,
+        min: 2.8,
         windup: 0.75,
         cool: 2.8,
         speed: 17,
@@ -654,11 +654,12 @@ var MOBS = {
         burn: 5,
         color: '#ff8a2e',
       },
-      // Close-range answer: a burning snap.
+      // Close-range answer: a burning snap that reaches past the spit's minimum.
       {
         kind: 'bite',
         dmg: 11,
-        reach: 2,
+        reach: 2.5,
+        lunge: 2.5,
         windup: 0.5,
         cool: 1.8,
         burn: 5,
@@ -877,7 +878,8 @@ var MOBS = {
         radius: 3.6,
         color: '#b06bff',
       },
-      // Close-range answer: a belly flop.
+      // Close-range answers: a belly flop at your feet, and a hop onto you between that and
+      // the mortar's minimum (the landing ring is up for the whole flight).
       {
         kind: 'slam',
         dmg: 18,
@@ -885,6 +887,15 @@ var MOBS = {
         radius: 3.6,
         windup: 0.75,
         cool: 3,
+      },
+      {
+        kind: 'leap',
+        dmg: 18,
+        reach: 8,
+        min: 3,
+        radius: 2.8,
+        windup: 0.8,
+        cool: 3.6,
       },
     ],
     pack: [1, 2],

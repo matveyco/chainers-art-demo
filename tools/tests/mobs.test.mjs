@@ -49,15 +49,69 @@ await test('every land has fodder, ranged, bruiser, elite and boss; fodder is ch
   }
 });
 
-await test('no beast that moves has a dead zone: something covers 0 m up to every ranged minimum', () => {
+await test('no beast that moves has a dead zone: its attacks cover 0 m up to every ranged minimum without a gap', () => {
   for (const def of Object.values(MOBS)) {
     if (def.still) continue;
     const ranged = def.attacks.filter((atk) => atk.min > 0 && atk.kind !== 'charge' && atk.kind !== 'leap');
     if (!ranged.length) continue;
-    const gap = Math.min(...ranged.map((atk) => atk.min));
-    const close = def.attacks.some((atk) => !(atk.min > 0) && atk.kind !== 'summon' && atk.reach + (atk.kind === 'bite' ? def.r * 0.5 : 0) >= Math.min(gap, 2));
-    assert.ok(close, `${def.name} has a close-range answer`);
+    const need = Math.min(...ranged.map((atk) => atk.min));
+    const melee = def.attacks.filter((atk) => !(atk.min > 0) && atk.kind !== 'summon');
+    // Beasts without `keep` walk in to melee when the target is inside the minimum; they only
+    // need a close attack. Beasts that keep their distance must cover the band without a gap.
+    assert.ok(melee.length, `${def.name} has a close attack`);
+    if (!def.keep) continue;
+    // The reach each attack is chosen at, as mobs.js picks it (bites add half the body radius).
+    const spans = def.attacks
+      .filter((atk) => atk.kind !== 'summon')
+      .map((atk) => [atk.min || 0, atk.reach + (atk.kind === 'bite' ? def.r * 0.5 : 0)])
+      .sort((p, q) => p[0] - q[0]);
+    let covered = 0;
+    for (const [lo, hi] of spans) if (lo <= covered + 1e-6) covered = Math.max(covered, hi);
+    assert.ok(covered >= need, `${def.name}: attacks reach ${covered.toFixed(2)} m without a gap, ranged minimum is ${need} m`);
   }
+});
+
+await test('shooters answer a player who holds any distance inside their ranged minimum (12 s at walk speed)', async () => {
+  for (const type of Object.keys(MOBS).filter((id) => MOBS[id].keep && !MOBS[id].still)) {
+    const need = Math.min(...MOBS[type].attacks.filter((atk) => atk.min > 0 && atk.kind !== 'charge' && atk.kind !== 'leap').map((atk) => atk.min));
+    for (let d = 1.5; d <= need + 1; d += 0.5) {
+      const { mobs } = await makeMobs();
+      const actor = fakeActor(0, d);
+      mobs.actors = [actor];
+      const m = mobs.spawn(type, 0, 0, { yaw: 0, alert: true, scale: 1 });
+      m.spawnT = 0;
+      let windups = 0, last = null;
+      for (let t = 0; t < 12; t += 1 / 60) {
+        mobs.update(1 / 60);
+        const dx = actor.pos.x - m.x, dz = actor.pos.z - m.z, dist = Math.hypot(dx, dz) || 1;
+        const want = dist - d, stepLen = Math.sign(want) * Math.min(Math.abs(want), PLAYER.walk / 60);
+        actor.pos.x -= (dx / dist) * stepLen;
+        actor.pos.z -= (dz / dist) * stepLen;
+        if (m.state === 'windup' && last !== m.atk) windups++;
+        last = m.state === 'windup' ? m.atk : null;
+      }
+      assert.ok(windups >= 2, `${MOBS[type].name} at ${d} m: ${windups} wind-ups in 12 s`);
+    }
+  }
+});
+
+await test('a stagger that cancels a wind-up brings that attack back soon (no 9 s idle Shardling)', async () => {
+  const { mobs } = await makeMobs();
+  const actor = fakeActor(0, 2.0);
+  mobs.actors = [actor];
+  const s = mobs.spawn('shardling', 0, 0, { yaw: 0, alert: true, scale: 1 });
+  s.spawnT = 0;
+  s.cool[0] = 0;
+  let t = 0, staggered = false;
+  for (; t < 6 && s.alive; t += 1 / 60) {
+    mobs.update(1 / 60);
+    if (s.state === 'windup' && !staggered) {
+      staggered = mobs.damage(s, 12, { zone: 'body', dx: 0, dz: 1 }).stagger;
+      assert.ok(staggered, 'the hit staggers');
+      assert.ok(s.cool[0] <= 2, `cool-down after the cancelled fuse is ${s.cool[0].toFixed(2)} s`);
+    }
+  }
+  assert.ok(!s.alive && t < 3, `the Shardling bursts ${t.toFixed(2)} s after its fuse was cut`);
 });
 
 await test('bites track until 68 % of the wind-up: standing still is bitten, stepping 1.2 m aside after the snarl is not', async () => {
@@ -179,6 +233,61 @@ await test('small budgets buy groups: every roaming pack has at least two beasts
       assert.ok(!pack.some((kind) => MOBS[kind].still), 'no turret in a roaming pack');
     }
   }
+});
+
+await test('a hold-out sends exactly one "Last wave", with one elite, at every threat', () => {
+  for (let threat = 1; threat <= 5; threat++) {
+    for (const clearFast of [false, true]) {
+      const toasts = [], packs = [];
+      const run = {
+        g: {
+          mobs: { active: 0 },
+          sfx: { at() {}, play() {} },
+          fx: { later() {}, burst() {} },
+          hud: { toast: (msg) => toasts.push(msg) },
+          level: { heightAt: () => 0 },
+        },
+        threat, zone: ZONES.woods, r: mulberry(threat), time: 0, marks: [],
+        beacon: { x: 0, z: 0 }, lanes: [{ x: 35, z: 0, angle: Math.PI / 2 }],
+        wave: 0, lastWave: false, holdT: THREAT.holdout[threat], waveT: 2.5,
+        compose: Run.prototype.compose, _wave: Run.prototype._wave, _safeSpawn: () => true,
+        _place: (pack) => packs.push(pack),
+      };
+      for (let t = 0; run.holdT > 0; t += 0.1) {
+        run.holdT -= 0.1;
+        run.waveT -= 0.1;
+        // A player who clears every wave at once makes the next one come early.
+        run.g.mobs.active = clearFast ? 0 : 10;
+        Run.prototype._holdWaves.call(run);
+      }
+      const lasts = toasts.filter((msg) => msg.startsWith('Last wave'));
+      assert.equal(lasts.length, 1, `threat ${threat}${clearFast ? ' (cleared fast)' : ''}: ${toasts.join(' | ')}`);
+      const elites = packs.flat().filter((kind) => kind === ZONES.woods.elite).length;
+      assert.ok(threat < 2 || threat >= 4 || elites === 1, `threat ${threat}: ${elites} elites`);
+    }
+  }
+});
+
+await test('a boss kill holds the level-up panel until its death has played', () => {
+  const offers = [];
+  const run = { xp: 0, level: 8, pending: 0, perkHoldT: 3.4, g: { choosing: false }, _offerPerk: (title) => offers.push(title) };
+  Run.prototype.addXp.call(run, 2000);
+  assert.ok(run.pending > 0 && offers.length === 0, 'no panel while the boss buckles');
+  for (let t = 0; t < 3; t += 0.1) Run.prototype._perkHold.call(run, 0.1);
+  assert.equal(offers.length, 0, 'still held at 3 s');
+  for (let t = 0; t < 0.6; t += 0.1) Run.prototype._perkHold.call(run, 0.1);
+  assert.equal(offers.length, 1, 'the panel comes up once the death is over');
+});
+
+await test('a boss target introduces itself in one banner: title and what to do', () => {
+  const says = [];
+  const boss = { def: MOBS.golem, alpha: false };
+  const run = { over: false, target: boss, say: (title, sub) => says.push([title, sub]), _targetHint: Run.prototype._targetHint, g: { hud: { boss() {} }, fx: { shake() {} } } };
+  run.g.run = run;
+  Run.prototype._intro.call(run, boss);
+  assert.equal(says.length, 1);
+  assert.ok(says[0][1].includes(MOBS.golem.title) && says[0][1].includes('Shoot the glowing sores'), says[0].join(' / '));
+  assert.ok(run._targetSaid, 'the objective will not say it again');
 });
 
 await test('death breaks the beast into tumbling parts that sink away; no confetti, even for a boss', async () => {

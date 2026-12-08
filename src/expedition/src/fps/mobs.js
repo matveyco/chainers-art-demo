@@ -13,9 +13,10 @@ import { MobBaker } from './bake.js';
 // longest side, each the oriented box of the triangles in it (body, legs, shins, arms, tail,
 // quills…); `head` and `jaw` slabs count as head shots; `armor_*` are boxes with health;
 // `weak_*` are their drawn box plus a sphere of at least HIT_ZONES.weakMin (0.25 m) or
-// weakMinBoss (0.4 m). A ray takes the first box it enters; a sore or plate wins if it is
-// entered no deeper than WEAK_TOL / ARMOR_TOL behind that, or (sores) when an exact triangle
-// test finds nothing drawn in front of it. A sore under a live plate does not count.
+// weakMinBoss (0.4 m). A ray takes the first box it enters; a plate wins if it is entered no
+// deeper than ARMOR_TOL behind that. A sore counts where its own triangles are the first thing
+// drawn, or where a visible part of it lies within a ring around the ray that makes it at least
+// the minimum sphere wide (_soreHit); a sore under a live plate only where it shows past it.
 // `MOBS[id].hitBoxes[node]` replaces a node's box (model space, scale 1) where the mesh is
 // misleading (the Tusker's head includes its tusks).
 // Node names read: head, jaw, leg_<fl|fr|bl|br|ml|mr>, shin_<..> (child of a leg, bends),
@@ -59,7 +60,9 @@ var BITE_JAWS = 0.55;
 // Feet more than this above the beast's own ground clear a slam (a jump near its apex does).
 var SLAM_CLEAR = 1.1;
 // Hit acceptance behind the first body surface (metres).
-var WEAK_TOL = 0.12;
+// Smallest ring (metres) around a ray in which a visible sore still counts (see _soreHit).
+var SORE_SLACK = 0.1;
+var SORE_SLACK_BOSS = 0.16;
 var ARMOR_TOL = 0.15;
 // How far behind the first box an exact triangle check may still find a sore or plate in the open.
 var OPEN_DEPTH = 3;
@@ -808,7 +811,7 @@ class Mobs {
     }
     return vol.inv;
   }
-  // A sore reached deeper than WEAK_TOL behind the first body box still counts when nothing
+  // A sore reached behind the first body box still counts when nothing
   // drawn is in front of it: the box was air there (recessed cores, mouths, throats).
   _openTo(entered, t, plate, ox, oy, oz, dirX, dirY, dirZ) {
     if (plate && rayVsLocalTris(this._inv(plate), nodeTris(plate.n), ox, oy, oz, dirX, dirY, dirZ, t - 0.005) >= 0) {
@@ -821,6 +824,71 @@ class Mobs {
       if (entered[i + 1] >= t || seen.has(vol.n)) continue;
       seen.add(vol.n);
       if (rayVsLocalTris(this._inv(vol.c), nodeTris(vol.n), ox, oy, oz, dirX, dirY, dirZ, t - 0.005) >= 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+  // Is an open sore honestly hit? Yes where its own triangles are the first thing drawn on the
+  // ray; and, so small sores stay easy to hit (HIT_ZONES.weakMin), when a visible part of the
+  // sore lies within a small ring around the ray (sampled with 12 offset rays). A sore hidden
+  // under the skin (the croc's mouth with the jaw shut) is not visible, so the snout over it
+  // never counts.
+  _soreHit(mob, weak, inv, entered, pad, ox, oy, oz, dirX, dirY, dirZ, maxT) {
+    const soreTris = nodeTris(weak.n),
+      tSore = rayVsLocalTris(inv, soreTris, ox, oy, oz, dirX, dirY, dirZ, maxT);
+    if (tSore >= 0 && this._openTo(entered, tSore, null, ox, oy, oz, dirX, dirY, dirZ)) {
+      return true;
+    }
+    const half = Math.min(weak.max[0] - weak.min[0], weak.max[1] - weak.min[1], weak.max[2] - weak.min[2]) * 0.5 * mob.sc,
+      ring = clamp(weak.r - half, mob.def.boss ? SORE_SLACK_BOSS : SORE_SLACK, weak.r) + pad;
+    // Two axes across the ray.
+    let ax = -dirZ,
+      ay = 0,
+      az = dirX;
+    const len = Math.hypot(ax, az);
+    if (len < 1e-4) {
+      ax = 1;
+      az = 0;
+    } else {
+      ax /= len;
+      az /= len;
+    }
+    const bx = dirY * az - dirZ * ay,
+      by = dirZ * ax - dirX * az,
+      bz = dirX * ay - dirY * ax;
+    for (let k = 0; k < 12; k++) {
+      const ang = (k % 6) * (Math.PI / 3) + (k < 6 ? 0 : Math.PI / 6),
+        rad = ring * (k < 6 ? 0.5 : 1),
+        ca = Math.cos(ang) * rad,
+        sa = Math.sin(ang) * rad;
+      if (this._soreSeen(mob, inv, soreTris, ox + ax * ca + bx * sa, oy + ay * ca + by * sa, oz + az * ca + bz * sa, dirX, dirY, dirZ, maxT)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  // Does an offset ray meet the sore with nothing of the beast drawn in front? (Its own boxes
+  // are checked here: the main ray's entered list does not hold what the offset ray crosses.)
+  _soreSeen(mob, inv, soreTris, ox, oy, oz, dirX, dirY, dirZ, maxT) {
+    const t = rayVsLocalTris(inv, soreTris, ox, oy, oz, dirX, dirY, dirZ, maxT);
+    if (t < 0) {
+      return false;
+    }
+    const seen = this._seenNodes || (this._seenNodes = new Set()),
+      parts = mob.parts;
+    seen.clear();
+    for (const vol of parts.vols) {
+      if (seen.has(vol.n)) continue;
+      const vinv = this._inv(vol.c);
+      if (rayVsLocalBox(vinv, vol.min, vol.max, 0, ox, oy, oz, dirX, dirY, dirZ, t) < 0) continue;
+      seen.add(vol.n);
+      if (rayVsLocalTris(vinv, nodeTris(vol.n), ox, oy, oz, dirX, dirY, dirZ, t - 0.005) >= 0) {
+        return false;
+      }
+    }
+    for (const plate of parts.armor) {
+      if (plate.alive && rayVsLocalTris(this._inv(plate), nodeTris(plate.n), ox, oy, oz, dirX, dirY, dirZ, t - 0.005) >= 0) {
         return false;
       }
     }
@@ -867,20 +935,23 @@ class Mobs {
       for (const weak of parts.weak) {
         if (!weak.alive) continue;
         const cover = weak.cover && weak.cover.alive ? weak.cover : null;
-        let t = rayVsLocalBox(this._inv(weak), weak.min, weak.max, padLocal, ox, oy, oz, dirX, dirY, dirZ, bestT);
+        const inv = this._inv(weak);
+        let t = rayVsLocalBox(inv, weak.min, weak.max, padLocal, ox, oy, oz, dirX, dirY, dirZ, bestT),
+          sphereT = -1;
         if (!cover) {
           this.zonePos(mob, weak, _tmpVec);
-          const sphereT = rayVsSphere(ox, oy, oz, dirX, dirY, dirZ, _tmpVec.x, _tmpVec.y, _tmpVec.z, weak.r + pad, bestT);
+          sphereT = rayVsSphere(ox, oy, oz, dirX, dirY, dirZ, _tmpVec.x, _tmpVec.y, _tmpVec.z, weak.r + pad, bestT);
           if (sphereT >= 0 && (t < 0 || sphereT < t)) {
             t = sphereT;
           }
         }
+        if (t < 0 || !(t < specT || (cover && part === cover))) continue;
         // A sore under a live plate counts only where it is drawn and nothing (the plate
-        // included) is in front of it; an open sore also by its generous sphere.
+        // included) is in front of it. An open sore: see _soreHit.
         if (
-          t >= 0 &&
-          (t < specT || (cover && part === cover)) &&
-          ((!cover && t <= firstT + WEAK_TOL) || (t < firstT + OPEN_DEPTH && this._openTo(entered, t, cover, ox, oy, oz, dirX, dirY, dirZ)))
+          cover
+            ? t < firstT + OPEN_DEPTH && this._openTo(entered, t, cover, ox, oy, oz, dirX, dirY, dirZ)
+            : t < firstT + OPEN_DEPTH && this._soreHit(mob, weak, inv, entered, pad, ox, oy, oz, dirX, dirY, dirZ, bestT)
         ) {
           specT = t;
           zone = 'weak';
@@ -1587,6 +1658,17 @@ class Mobs {
     }
   }
   _set(mob, state) {
+    // A wind-up cut short by a stagger or stun was never used: it comes back soon instead of
+    // keeping its full cool-down (a staggered Shardling would otherwise stand by you for 9 s).
+    if (mob.state === 'windup' && (state === 'stagger' || state === 'stun') && mob.atk) {
+      const idx = mob.def.attacks.indexOf(mob.atk),
+        retry = clamp((mob.atk.windup || 0.5) * 1.5, 0.6, 1.2);
+      if (idx >= 0) {
+        mob.cool[idx] = Math.min(mob.cool[idx], retry + ((state === 'stagger' ? mob.staggerT : mob.stunT) || 0));
+      } else if (mob.atk === BLINK_TELL && mob.def.blink) {
+        mob.blinkT = Math.min(mob.blinkT, retry + 0.5);
+      }
+    }
     mob.state = state;
     mob.t = 0;
   }
@@ -1821,7 +1903,7 @@ class Mobs {
           // The Shardling screams as it runs in: the horde is heard before it is seen.
           mob.screamT -= dt;
           if (mob.screamT <= 0) {
-            mob.screamT = 1 + Math.random() * 0.5;
+            mob.screamT = 1.6 + Math.random() * 0.8;
             if (this.cb.sfx) {
               this.cb.sfx('kamikaze', mob);
             }

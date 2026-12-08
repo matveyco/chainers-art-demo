@@ -15,14 +15,16 @@ export const SRC = join(REPO, 'src/expedition/src/');
 // The rebuilt sources before this work: the baseline for before/after numbers.
 export const BEFORE_REF = 'c5cd414';
 
-let beforeDir = null;
-export function beforeSrc() {
-  if (beforeDir) return beforeDir;
-  const dir = mkdtempSync(join(tmpdir(), 'exp-before-'));
-  execSync(`git archive ${BEFORE_REF} src/expedition/src | tar -x -C ${dir}`, { cwd: REPO });
-  beforeDir = join(dir, 'src/expedition/src/');
-  return beforeDir;
+const refDirs = new Map();
+// The game sources at a git ref, extracted to a temp folder (for before/after measurements).
+export function srcAt(ref) {
+  if (refDirs.has(ref)) return refDirs.get(ref);
+  const dir = mkdtempSync(join(tmpdir(), 'exp-ref-'));
+  execSync(`git archive ${ref} src/expedition/src | tar -x -C ${dir}`, { cwd: REPO });
+  refDirs.set(ref, join(dir, 'src/expedition/src/'));
+  return refDirs.get(ref);
 }
+export const beforeSrc = () => srcAt(BEFORE_REF);
 export const load = (srcRoot, rel) => import(pathToFileURL(join(srcRoot, rel)).href);
 
 const glbCache = new Map();

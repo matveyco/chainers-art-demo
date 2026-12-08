@@ -38,7 +38,8 @@ var MOB_SOUNDS = {
   windup_blink: 'charge_up',
   strike_charge: 'roar',
   strike_burst: 'explode',
-  kamikaze: 'warn',
+  // A crystal shriek, not the UI 'warn' that announces horde waves (until a dedicated asset).
+  kamikaze: 'blink',
   intro: 'roar',
   death_boss: 'roar',
   collapse: 'slam',

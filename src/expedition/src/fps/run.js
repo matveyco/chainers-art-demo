@@ -1,6 +1,9 @@
 import { mulberry32, clamp, lerp } from '../core/util.js';
 import { ZONES, JOBS, THREAT, MOBS, PLAYER, SOLO_BONUS, xpToNext, PERKS } from './config.js';
 var TAU3 = Math.PI * 2;
+// Game seconds the level-up panel waits after a boss kill: the 2.4 s buckle, the collapse and
+// a beat to see the pieces fall.
+var BOSS_PERK_HOLD = 3.4;
 var PICKUPS = {
   scrap: {
     model: 'pk_scrap',
@@ -42,6 +45,7 @@ class Run {
     this.level = 1;
     this.perks = {};
     this.pending = 0;
+    this.perkHoldT = 0;
     this.rerolls = 0;
     this.scrap = 0;
     this.shard = 0;
@@ -55,6 +59,7 @@ class Run {
     this.holdT = 0;
     this.waveT = 0;
     this.wave = 0;
+    this.lastWave = false;
     this.lanes = null;
     this.nests = [];
     this.target = null;
@@ -159,11 +164,19 @@ class Run {
       return;
     }
     const def = mob.def;
-    this.say(def.name, mob.alpha ? 'The pack leader' : def.title || '');
+    // The job's own target gets one banner: its title and what to do, not two in a row.
+    const hint = mob === this.target ? this._targetHint() : '';
+    if (hint) {
+      this._targetSaid = true;
+    }
+    this.say(def.name, [mob.alpha ? 'The pack leader' : def.title || '', hint].filter(Boolean).join(' \xB7 '));
     if (def.boss) {
       this.g.hud.boss(mob);
     }
     this.g.fx.shake(def.boss ? 0.5 : 0.25);
+  }
+  _targetHint() {
+    return !this.target ? '' : this.target.def.boss ? 'Shoot the glowing sores' : 'Bring it down';
   }
   // What nests breed: the land's fodder.
   _cheap() {
@@ -695,6 +708,11 @@ class Run {
       loot.medkit = 1;
     }
     this.dropLoot(pos.x, pos.y, pos.z, loot, mobDef.boss ? 2.4 : mobDef.elite ? 1.5 : 1);
+    // A boss buckles and breaks apart for about 3 s: the level-up panel (which pauses the game)
+    // waits until it is over instead of freezing the death behind a modal.
+    if (mobDef.boss) {
+      this.perkHoldT = BOSS_PERK_HOLD;
+    }
     // A Shardling that blew itself up on you pays no experience.
     if (credited) {
       this.addXp(mobDef.xp * THREAT.xp[threat] * (mob.alpha ? 2 : 1) * (game.squad.count ? 1 : SOLO_BONUS.xp));
@@ -760,7 +778,13 @@ class Run {
       this.pending++;
       need = xpToNext(this.level);
     }
-    if (this.pending > 0 && !this.g.choosing) {
+    if (this.pending > 0 && !this.g.choosing && !(this.perkHoldT > 0)) {
+      this._offerPerk('Level ' + this.level);
+    }
+  }
+  // The level-up panel held back during a boss death comes up when it is over.
+  _perkHold(dt) {
+    if (this.perkHoldT > 0 && (this.perkHoldT -= dt) <= 0 && this.pending > 0 && !this.g.choosing) {
       this._offerPerk('Level ' + this.level);
     }
   }
@@ -914,11 +938,11 @@ class Run {
         this._advance(1);
         if (this.target && this.target.def.boss) {
           game.hud.boss(this.target);
-          this.say(this.target.def.name, 'Shoot the glowing sores');
-        } else {
-          if (this.target) {
-            this.say('The pack leader', 'Bring it down');
-          }
+        }
+        // Skipped when the target has already introduced itself with the same hint.
+        if (this.target && !this._targetSaid) {
+          this._targetSaid = true;
+          this.say(this.target.def.boss ? this.target.def.name : 'The pack leader', this._targetHint());
         }
       }
     }
@@ -940,6 +964,7 @@ class Run {
           this.holdT = THREAT.holdout[this.threat];
           this.waveT = 2.5;
           this.wave = 0;
+          this.lastWave = false;
           this.lanes = this._lanes();
           game.fx.burst('fire', this.beacon.x, level.heightAt(this.beacon.x, this.beacon.z) + 3.8, this.beacon.z, 30, 1.6);
           game.fx.flash(this.beacon.x, level.heightAt(this.beacon.x, this.beacon.z) + 4, this.beacon.z, '#ff9a2e', 8, 40, 0.6);
@@ -959,13 +984,7 @@ class Run {
       if (Math.random() < dt * 5) {
         game.fx.burst('ember', this.beacon.x, fireY, this.beacon.z, 1, 1.2);
       }
-      // Keep the pressure on: when the field is nearly clear the next wave comes early.
-      if (this.wave > 0 && this.waveT > 2.5 && game.mobs.active <= 2) {
-        this.waveT = 2.5;
-      }
-      if (this.waveT <= 0 && this.holdT > 4) {
-        this.waveT = this._wave() ? THREAT.waveGap[this.threat] : 2;
-      }
+      this._holdWaves();
       if (this.holdT <= 0) {
         this._advance(this.steps.indexOf('Board the wagon'));
         this.say('The wagon is ready', 'Get on!');
@@ -1089,6 +1108,17 @@ class Run {
     }
     return lanes;
   }
+  // When the next hold-out wave goes (called every frame of the hold).
+  _holdWaves() {
+    // Keep the pressure on: when the field is nearly clear the next wave comes early.
+    if (this.wave > 0 && !this.lastWave && this.waveT > 2.5 && this.g.mobs.active <= 2) {
+      this.waveT = 2.5;
+    }
+    // Once the last wave (and its elite) has been sent, the rest of the hold is fighting it.
+    if (this.waveT <= 0 && this.holdT > 4 && !this.lastWave) {
+      this.waveT = this._wave() ? THREAT.waveGap[this.threat] : 2;
+    }
+  }
   // One hold-out wave: a bigger group from one announced lane — howls from that side, a toast
   // naming the direction, a marker on screen and compass for a few seconds.
   _wave() {
@@ -1112,6 +1142,7 @@ class Run {
       }
     }
     this.wave++;
+    // The last wave is the first one sent with too little time left for a full gap after it.
     const last = this.holdT < THREAT.waveGap[threat] * 1.6,
       // The last wave brings the land's elite from threat 2 (any wave from threat 4), on top
       // of the horde rather than instead of it.
@@ -1121,6 +1152,7 @@ class Run {
     if (!pack.length) {
       return false;
     }
+    this.lastWave = last;
     // A front across the lane, so the wave reads as one line coming in.
     this._place(pack, lane.x, lane.z, Math.min(7, 2 + pack.length * 0.7), Math.cos(lane.angle), -Math.sin(lane.angle));
     game.sfx.at('howl', lane.x, lane.z, 1, 120);
@@ -1152,6 +1184,7 @@ class Run {
     const game = this.g,
       player = game.player;
     this.time += dt;
+    this._perkHold(dt);
     this._pickups(dt);
     this._objective(dt);
     if (this.marks.some((mark) => mark.until !== void 0 && mark.until < this.time)) {
