@@ -1226,6 +1226,9 @@ var MOBS = {
     model: 'fmob_golem',
     zone: 'shard',
     role: 'boss',
+    // The last boss stands a head over everything in its land (5.2 m; the Blight Bear is 2.2 m) and
+    // reads from 30 m: hit volumes, reach and radius scale with it.
+    scale: 1.3,
     hp: 5200,
     speed: 3.6,
     turn: 100,
