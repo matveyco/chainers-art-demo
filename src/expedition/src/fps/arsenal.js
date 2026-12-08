@@ -169,17 +169,23 @@ var LATCH_OPEN = { shotgun: ['y', 22], launcher: ['x', -14], caster: ['y', 65] }
 // Hip framing per gun, in camera space after the gun-FOV scale: hip [right, up, forward(-)] in metres and turn
 // [yaw (muzzle to the left +), pitch (muzzle up +), roll] in degrees. Both fade out as the gun comes up to the
 // sight, so aiming still lines up each gun's `sight` node on the axis. Checked at the game camera: the gun reads
-// bigger than the hands, its side shows, and nothing reaches the near plane.
+// bigger than the hands, its side shows, and nothing reaches the near plane. As in Counter-Strike the muzzle ends
+// in the lower-right third, at least ~7.5 % of the screen height below and right of the crosshair (checked at
+// 800 x 450 at rest and on the kick's peak), so the target, and the ground a lobbed jar lands on, stay in view.
+// `ads` [right, up, forward(-)] moves the aimed pose off the sight and `adsTurn` [yaw, pitch, roll] turns it (both
+// faded in with the aim): further out, lower and tipped up about the grip so the front post still meets the
+// line while the frame behind it drops away and a beast at 10 m stays readable over the barrel.
 var VIEW_FIT = {
   default: { hip: null, turn: [0, 0, 0] },
-  revolver: { hip: [0.15, -0.15, -0.52], turn: [10, 3, -4] },
+  revolver: { hip: [0.15, -0.15, -0.52], turn: [10, 3, -4], ads: [0, -0.03, -0.16], adsTurn: [0, 6, 0] },
   nailer: { hip: [0.16, -0.17, -0.58], turn: [12, 3, -3] },
-  shotgun: { hip: [0.16, -0.17, -0.58], turn: [10, 3, -3] },
+  shotgun: { hip: [0.2, -0.218, -0.58], turn: [5, 3, -3], ads: [0, -0.045, -0.3], adsTurn: [0, 5, 0] },
   rifle: { hip: [0.19, -0.2, -0.62], turn: [8, 2, -3] },
-  caster: { hip: [0.14, -0.17, -0.74], turn: [14, 3, -3] },
-  launcher: { hip: [0.16, -0.19, -0.7], turn: [14, 3, -3] },
-  arc: { hip: [0.16, -0.17, -0.6], turn: [12, 3, -3] },
+  caster: { hip: [0.205, -0.225, -0.72], turn: [5, 3, -3] },
+  launcher: { hip: [0.22, -0.262, -0.7], turn: [5, 3, -3] },
+  arc: { hip: [0.235, -0.232, -0.6], turn: [1, 3, -3] },
 };
+var NO_OFFSET = [0, 0, 0];
 // The screen shape VIEW_FIT is framed for (width / height).
 var HIP_ASPECT = 16 / 9;
 // How far (metres) the kick may push an aimed gun back towards the eye from its ADS position.
@@ -325,7 +331,12 @@ class ViewModel {
       this.glowMats = mats;
     }
     const sightPos = this.parts.sight ? this.parts.sight.getLocalPosition() : new pc.Vec3(0, 0.12, 0);
-    this.adsPos = new pc.Vec3(sightPos.x, -sightPos.y, -VIEW.adsBack + sightPos.z);
+    // The aimed pose: the sight on the axis, moved and turned by the gun's VIEW_FIT ads / adsTurn (re-equip after
+    // live-tuning them).
+    const fit = VIEW_FIT[weaponId] || VIEW_FIT.default,
+      adsOff = fit.ads || NO_OFFSET;
+    this.adsPos = new pc.Vec3(sightPos.x + adsOff[0], -sightPos.y + adsOff[1], -VIEW.adsBack + sightPos.z + adsOff[2]);
+    this.adsTurn = fit.adsTurn || NO_OFFSET;
     this.muzzleLocal = this.parts.muzzle ? null : new pc.Vec3(0, 0.05, 0.5);
     this._buildFlash(def);
     engine.toViewLayer(holder);
@@ -2057,12 +2068,16 @@ class Arsenal {
       aspect = device && device.height > 0 ? device.width / device.height : HIP_ASPECT,
       narrow = clamp(aspect / HIP_ASPECT, 0.6, 1),
       hip = fit.hip || weapon.hip || VIEW.hip;
-    let x = lerp(hip[0] * narrow, view.adsPos.x, this.ads),
-      posY = lerp(hip[1], view.adsPos.y, this.ads),
-      posZ = lerp(hip[2] * (1 + (1 - narrow) * 0.5), view.adsPos.z, this.ads),
-      pitch = fit.turn[1] * fitK,
-      yaw = fit.turn[0] * fitK,
-      roll = fit.turn[2] * fitK;
+    const adsX = view.adsPos.x,
+      adsY = view.adsPos.y,
+      adsZ = view.adsPos.z;
+    let x = lerp(hip[0] * narrow, adsX, this.ads),
+      posY = lerp(hip[1], adsY, this.ads),
+      posZ = lerp(hip[2] * (1 + (1 - narrow) * 0.5), adsZ, this.ads),
+      adsTurn = view.adsTurn,
+      pitch = fit.turn[1] * fitK + adsTurn[1] * this.ads,
+      yaw = fit.turn[0] * fitK + adsTurn[0] * this.ads,
+      roll = fit.turn[2] * fitK + adsTurn[2] * this.ads;
     x += Math.cos(bobPhase) * 0.014 * bobW - sway.x.x * 0.003 * hipK;
     posY +=
       Math.sin(bobPhase * 2) * 0.012 * bobW +
@@ -2080,7 +2095,7 @@ class Arsenal {
     const kickZ = kick.z.x * lerp(1, 0.3, this.ads);
     posZ += kickZ;
     posY += kickZ * 0.18;
-    if (this.ads > 0) posZ = Math.min(posZ, view.adsPos.z + ADS_KICK_ROOM + (1 - this.ads) * 0.5);
+    if (this.ads > 0) posZ = Math.min(posZ, adsZ + ADS_KICK_ROOM + (1 - this.ads) * 0.5);
     pitch += kick.p.x * lerp(1, 0.4, this.ads);
     roll += kick.r.x;
     yaw += kick.y.x;
