@@ -646,8 +646,8 @@ var WEAPON_UPGRADE = {
 //   fodder (cheap, big enough to hit, runs straight, never faster than a sprinting player),
 //   ranged (keeps its distance, but has a close-range answer), bruiser (tanky melee with a
 //   readable big move), elite (pack leader) and boss. `role` drives the spawn composer.
-// Timings: bites stop tracking the target at 68 % of the wind-up (mobs.js BITE_LOCK), so a
-// wind-up of 0.5 s leaves 0.16 s to step out of the jaws after the snarl.
+// Timings: bites stop tracking the target at half the wind-up (mobs.js BITE_LOCK), so a
+// wind-up of 0.5 s leaves 0.25 s to step out of the jaws after the snarl (about 1.2 m walking).
 // `scale` multiplies the model (and so its hit volumes); `size` is the box at scale 1 used
 // for the placeholder model, the centre of mass and height tests. Hit registration itself
 // comes from the model's part nodes (see mobs.js, "Hit volumes").

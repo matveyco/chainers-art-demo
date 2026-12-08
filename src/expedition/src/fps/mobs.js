@@ -2,7 +2,7 @@ import { pc, ent, walkTree } from '../world/engine.js';
 import { GRID, TILE, HALF } from './terrain.js';
 import { ballisticVelocity } from './shots.js';
 import { clamp, lerp } from '../core/util.js';
-import { MOBS, HIT_ZONES, ZONES } from './config.js';
+import { MOBS, HIT_ZONES, ZONES, PLAYER } from './config.js';
 import { rayVsSphere } from './solids.js';
 import { MobBaker } from './bake.js';
 
@@ -56,12 +56,27 @@ var LEG_PHASE = {
   mr: 0.8,
 };
 // Share of a wind-up during which the beast still follows its target; then the aim is locked.
-var BITE_LOCK = 0.68;
+// A bite locks at half its wind-up: a 0.5 s snarl leaves 0.25 s to step out of the jaws, about
+// 1.2 m at walking speed, more than the jaws' reach (BITE_JAWS + the player's radius, 0.93 m).
+var BITE_LOCK = 0.5;
 var AIM_LOCK = 0.72;
-// A bite hurts actors within this radius (plus the actor's own) of where the jaws close.
+// A bite hurts actors within this radius (plus the actor's own) of where the jaws close; the
+// small beasts' (not elites or bosses) jaws are BITE_JAWS_SMALL.
 var BITE_JAWS = 0.55;
+var BITE_JAWS_SMALL = 0.42;
 // Feet more than this above the beast's own ground clear a slam (a jump near its apex does).
 var SLAM_CLEAR = 1.1;
+// A slam's ring is never bigger than a player who starts walking SLAM_REACT s into the wind-up can
+// leave (with SLAM_SPARE m to spare): close in on a boss and the walk out still works.
+var SLAM_REACT = 0.3;
+var SLAM_SPARE = 1.2;
+// A mortar volley: the first shell lands where the target stood at launch (no lead), the rest on a
+// ring MORTAR_RING x the blast radius around it, leaving a MORTAR_GAP (radians) opening to one side
+// of the line from the beast: standing still costs about one shell, walking out the gap none.
+var MORTAR_RING = 1.15;
+var MORTAR_GAP = 1.75;
+// Lead of a single spit, in shares of its flight time.
+var SPIT_LEAD = 0.3;
 // Hit acceptance behind the first body surface (metres).
 // Smallest ring (metres) around a ray in which a visible sore still counts (see _soreHit).
 var SORE_SLACK = 0.1;
@@ -2217,6 +2232,10 @@ class Mobs {
           mob.aimX = tx + (target && target.vel ? target.vel.x * lead : 0);
           mob.aimZ = tz + (target && target.vel ? target.vel.z * lead : 0);
           mob.aimY = ty;
+          // Where the beast stood when its aim locked: the jaws close from there, so a beast
+          // still sliding in from its run does not carry them onto a player stepping back.
+          mob.lockX = mob.x;
+          mob.lockZ = mob.z;
         }
         const aimDx = mob.aimX - mob.x,
           aimDz = mob.aimZ - mob.z,
@@ -2434,7 +2453,15 @@ class Mobs {
     }
     mob.aimX = aimX;
     mob.aimZ = aimZ;
+    mob.lockX = mob.x;
+    mob.lockZ = mob.z;
     mob.hitDone = false;
+    if (atk.kind === 'slam') {
+      // The ring shrinks to what a walk out can beat from where the target stands now.
+      const target = mob.target,
+        dist = target ? Math.hypot(target.pos.x - mob.x, target.pos.z - mob.z) : 0;
+      mob.slamR = clamp(dist + PLAYER.walk * Math.max(0, atk.windup - SLAM_REACT) - SLAM_SPARE, Math.min(atk.radius, 2.5), atk.radius);
+    }
     mob.ringT = 0;
     this._set(mob, 'windup');
     if (this.cb.sfx) {
@@ -2454,7 +2481,8 @@ class Mobs {
       if (mob.ringT <= 0) {
         mob.ringT = 0.3;
         // Drawn at the true reach (the actor's radius is part of the test).
-        fx.ring(mob.x, mob.y + 0.08, mob.z, atk.radius + 0.38, (atk.radius + 0.38) * 0.25, {
+        const ringR = (mob.slamR || atk.radius) + 0.38;
+        fx.ring(mob.x, mob.y + 0.08, mob.z, ringR, ringR * 0.25, {
           color: '#ff5a2e',
           life: 0.3,
           width: 0.16,
@@ -2566,16 +2594,18 @@ class Mobs {
     }
     switch (atk.kind) {
       case 'bite': {
-        // The jaws close where the target was when the aim locked (or closer): step out of
-        // that spot after the snarl and the bite misses.
+        // The jaws close where the target was when the aim locked (or closer), reached from where
+        // the beast stood then: step out of that spot after the snarl and the bite misses.
         const yawRad = mob.yaw * DEG,
           fwdX = Math.sin(yawRad),
           fwdZ = Math.cos(yawRad),
+          fromX = mob.lockX ?? mob.x,
+          fromZ = mob.lockZ ?? mob.z,
           reach = atk.reach + mob.r * 0.5,
-          aimDist = Math.hypot(mob.aimX - mob.x, mob.aimZ - mob.z),
+          aimDist = Math.hypot(mob.aimX - fromX, mob.aimZ - fromZ),
           jawDist = Math.min(reach, Math.max(mob.r * 0.6, aimDist)),
-          jawX = mob.x + fwdX * jawDist,
-          jawZ = mob.z + fwdZ * jawDist;
+          jawX = fromX + (aimDist > 1e-3 ? (mob.aimX - fromX) / aimDist : fwdX) * jawDist,
+          jawZ = fromZ + (aimDist > 1e-3 ? (mob.aimZ - fromZ) / aimDist : fwdZ) * jawDist;
         mob.lunge = 1;
         mob.jawA = 0;
         if (atk.lunge) {
@@ -2586,7 +2616,7 @@ class Mobs {
           if (!actor.alive) continue;
           const dy = actor.pos.y - mob.y;
           if (
-            Math.hypot(actor.pos.x - jawX, actor.pos.z - jawZ) < BITE_JAWS + (actor.radius || 0.4) &&
+            Math.hypot(actor.pos.x - jawX, actor.pos.z - jawZ) < (mob.def.elite || mob.def.boss ? BITE_JAWS : BITE_JAWS_SMALL) + (actor.radius || 0.4) &&
             dy < mob.def.size[1] * mob.sc + 0.6 &&
             dy > -1
           ) {
@@ -2634,7 +2664,7 @@ class Mobs {
         break;
       }
       case 'slam':
-        this._shock(mob, atk.radius, atk.dmg, true);
+        this._shock(mob, mob.slamR || atk.radius, atk.dmg, true);
         this._set(mob, 'recover');
         break;
       case 'quill':
@@ -2825,14 +2855,37 @@ class Mobs {
       });
       this.fx.burst('dust', mx, my, mz, 2, 0.6);
     } else {
-      const isMortar = atk.kind === 'mortar',
-        grav = isMortar ? 12 : 14,
-        dist = Math.hypot(tx - mx, tz - mz),
-        flight = isMortar ? clamp(1.3 + dist / 45, 1.4, 2.3) : clamp(dist / atk.speed, 0.45, 1.5),
-        spreadX = (Math.random() - 0.5) * (isMortar ? 5 : 1.6),
-        spreadZ = (Math.random() - 0.5) * (isMortar ? 5 : 1.6),
-        landX = tx + tvx * flight * 0.6 + spreadX,
-        landZ = tz + tvz * flight * 0.6 + spreadZ,
+      const isMortar = atk.kind === 'mortar';
+      let landX, landZ, flight;
+      if (isMortar) {
+        // The volley's pattern (see MORTAR_RING): a centre where the target stands at the first
+        // launch, then a ring around it with an opening to one side.
+        const seq = mob.seq || { left: 1 },
+          shot = (atk.count || 1) - seq.left;
+        if (shot === 0 || seq.cx === undefined) {
+          const side = Math.random() < 0.5 ? 1 : -1;
+          seq.cx = tx + (Math.random() - 0.5) * 0.8;
+          seq.cz = tz + (Math.random() - 0.5) * 0.8;
+          // The opening faces across the line from the beast, to its left or right.
+          seq.gapAng = Math.atan2(tx - mob.x, tz - mob.z) + (side * Math.PI) / 2;
+        }
+        landX = seq.cx;
+        landZ = seq.cz;
+        if (shot > 0) {
+          const ring = (atk.count || 1) - 1,
+            step = ring > 1 ? (TAU - MORTAR_GAP) / (ring - 1) : 0,
+            ang = ring > 1 ? seq.gapAng + MORTAR_GAP / 2 + (shot - 1) * step : seq.gapAng + Math.PI,
+            rad = atk.radius * MORTAR_RING;
+          landX += Math.sin(ang) * rad;
+          landZ += Math.cos(ang) * rad;
+        }
+        flight = clamp(1.3 + Math.hypot(landX - mx, landZ - mz) / 45, 1.4, 2.3);
+      } else {
+        flight = clamp(Math.hypot(tx - mx, tz - mz) / atk.speed, 0.45, 1.5);
+        landX = tx + tvx * flight * SPIT_LEAD + (Math.random() - 0.5) * 1.6;
+        landZ = tz + tvz * flight * SPIT_LEAD + (Math.random() - 0.5) * 1.6;
+      }
+      const grav = isMortar ? 12 : 14,
         landY = this.level.heightAt(landX, landZ),
         vel = ballisticVelocity(mx, my, mz, landX, landY + 0.2, landZ, grav, flight);
       this.shots.fire({
