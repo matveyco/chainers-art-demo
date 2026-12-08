@@ -30,7 +30,8 @@ import { MobBaker } from './bake.js';
 //     opts: dx/dz (direction the hit travels), x/y/z (impact), zone, force (× flinch),
 //     knock (m/s-ish push), stagger (force a stagger).
 //   mobs.onHitReact = (mob, info) => {}  — called after every reaction, info: { dealt, zone,
-//     crit, killed, stagger, force, dx, dz, x, y, z }. Use it for hit-stop or camera kicks.
+//     crit, killed, stagger, force, dx, dz, x, y, z, owner, weapon }. Use it for hit-stop or
+//     camera kicks (check owner === player: squad shots and burns react too).
 //
 // Death. A beast breaks into its part nodes, which tumble with gravity and bounce on the
 // terrain for about a second, then sink into the ground; a burst in the land's colour
@@ -1059,6 +1060,8 @@ class Mobs {
         x: opts.x,
         y: opts.y,
         z: opts.z,
+        owner: opts.owner || null,
+        weapon: opts.weapon || null,
       });
     }
     return result;
