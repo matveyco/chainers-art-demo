@@ -4,7 +4,8 @@ import { VIEW, PLAYER } from './config.js';
 import { pc } from '../world/engine.js';
 var DEG2RAD2 = Math.PI / 180;
 var yawQuat = new pc.Quat();
-var pitchRollQuat = new pc.Quat();
+var pitchQuat = new pc.Quat();
+var rollQuat = new pc.Quat();
 // Movement runs on a fixed 120 Hz step so jump height, landings and step-ups are the same at
 // any frame rate; the camera shows the body interpolated between the last two steps.
 var STEP = 1 / 120;
@@ -811,8 +812,10 @@ class PlayerController {
       p = this.renderPos;
     this.cam.setPosition(p.x + cosYaw * bobX, p.y + this.eye + this.stepY + this.landY + bobY, p.z - sinYaw * bobX);
     yawQuat.setFromEulerAngles(0, yawDeg, 0);
-    pitchRollQuat.setFromEulerAngles(pitchDeg, 0, this.roll + this.punchVR + shakeR);
-    this.cam.setRotation(yawQuat.mul(pitchRollQuat));
+    // roll turns about the view axis (applied last), so it never moves the crosshair
+    pitchQuat.setFromEulerAngles(pitchDeg, 0, 0);
+    rollQuat.setFromEulerAngles(0, 0, this.roll + this.punchVR + shakeR);
+    this.cam.setRotation(yawQuat.mul(pitchQuat).mul(rollQuat));
   }
 }
 function accelerate(vel, dirX, dirZ, wishSpeed, gain) {

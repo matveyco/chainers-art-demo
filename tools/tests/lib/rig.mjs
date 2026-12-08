@@ -38,7 +38,9 @@ export function makeEngine() {
     getPosition() {
       return this.pos;
     },
-    setRotation() {},
+    setRotation(q) {
+      this.rot = q.clone ? q.clone() : q;
+    },
   };
   return {
     camera: cam,

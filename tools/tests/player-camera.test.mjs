@@ -96,6 +96,27 @@ if (src) {
   check(Math.abs(p.hurtP) <= 5 && Math.abs(p.hurtY) <= 3, 'damage punch not clamped');
   rows.push(['aim pitch after 20 heavy hits (deg, clamped)', p.hurtP]);
 
+  // the crosshair (camera forward) is where aim() points, with a damage punch and a rolled view
+  {
+    const { rig: r5 } = fresh();
+    const q = r5.player;
+    q.pitch = 0.5;
+    q.hurt(30, 3, 0);
+    q.viewPunch(0, 0, 8);
+    q.aimOffsetP = 1.5;
+    r5.engine.rig.shake = 0;
+    run(r5, 60, 1 / 60, () => {
+      r5.engine.rig.shake = 0;
+    });
+    q.trauma = 0;
+    r5.engine.app.fire('prerender');
+    const rot = r5.engine.camera.rot,
+      fwd = rot.transformVector(new (q.pos.constructor)(0, 0, -1)),
+      off = (Math.acos(Math.min(1, fwd.dot(q.aim()))) * 180) / Math.PI;
+    rows.push(['crosshair vs aim() with hurt punch, roll and recoil (deg)', off]);
+    check(off < 0.01, `crosshair is ${fmt(off)} deg off the aim`);
+  }
+
   // FOV punch: through the projection, camera.fov untouched
   const { rig: r3 } = fresh();
   run(r3, 60, 0.5);
