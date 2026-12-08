@@ -99,12 +99,14 @@ var PARTICLE_KINDS = {
     long: [1.9, 0.55, 0.8],
     spin: 620,
   },
+  // Chips of rock: small, and they land within a couple of metres (no grey crates over the tree line).
   stone: {
     colors: ['#c3c6ce', '#8a8d99', '#a8a48e', '#5e616c'],
-    size: [0.05, 0.14],
+    size: [0.035, 0.1],
     life: [0.6, 1.1],
-    vy: [2, 5],
-    speed: [2, 6.5],
+    vy: [1.5, 4],
+    speed: [1.5, 5],
+    grain: 0.12,
     grav: -17,
     drag: 0.3,
     bounce: 0.42,
@@ -140,12 +142,15 @@ var PARTICLE_KINDS = {
     out: 0.55,
     spin: 200,
   },
+  // Chunks of beast: small, in the beast's fur and meat (FxSystem.meat), each a little lighter or darker (grain),
+  // landing within about 2 m: a readable voxel pop, not slabs thrown into the sky.
   gib: {
-    colors: ['#5b5a62', '#37363c', '#8a4a2a'],
-    size: [0.06, 0.2],
-    life: [1.3, 2.3],
-    vy: [3, 8],
-    speed: [2.5, 8],
+    colors: ['#7a2a1a', '#9e3324', '#5a1e14'],
+    size: [0.04, 0.12],
+    life: [1.1, 1.9],
+    vy: [1.5, 4],
+    speed: [1.5, 4.5],
+    grain: 0.16,
     grav: -19,
     drag: 0.5,
     bounce: 0.35,
@@ -181,25 +186,26 @@ var PARTICLE_KINDS = {
   },
   shard: {
     colors: ['#b06bff', '#8a4fe0', '#3fe0d0', '#d6c2ff'],
-    size: [0.07, 0.2],
-    life: [0.7, 1.4],
-    vy: [3, 8],
-    speed: [3, 9],
+    size: [0.05, 0.13],
+    life: [0.6, 1.2],
+    vy: [1.5, 4.5],
+    speed: [2, 6],
     grav: -15,
     drag: 0.6,
     bounce: 0.4,
     in: 0.03,
     out: 0.7,
     glow: true,
-    long: [0.6, 0.6, 1.7],
+    long: [0.5, 0.5, 1.2],
     spin: 700,
   },
   plate: {
     colors: ['#6f7378', '#4a4c50', '#8d9498'],
-    size: [0.18, 0.4],
-    life: [1.6, 2.6],
-    vy: [4, 8],
-    speed: [3, 8],
+    size: [0.1, 0.22],
+    life: [1.4, 2.2],
+    vy: [2, 4.5],
+    speed: [2, 5],
+    grain: 0.12,
     grav: -19,
     drag: 0.3,
     bounce: 0.4,
@@ -276,10 +282,10 @@ var PARTICLE_KINDS = {
   },
   goo: {
     colors: ['#8a9a3a', '#62782a', '#b3b84a'],
-    size: [0.08, 0.2],
+    size: [0.05, 0.13],
     life: [0.5, 1],
-    vy: [2, 6],
-    speed: [2, 6],
+    vy: [1.5, 4],
+    speed: [1.5, 4.5],
     grav: -16,
     drag: 0.6,
     in: 0.05,
@@ -341,6 +347,15 @@ var PARTICLE_KINDS = {
     glow: true,
   },
 };
+// Impact sizing (FxSystem.impact): the most a far hit's star and dust may grow, the most its debris may grow,
+// the range past which no dust puff is drawn, and the dust's life share (dust lives 0.5-1 s; x0.5 is under 0.5 s).
+var IMPACT_FAR_PUFF = 1.2;
+var IMPACT_FAR_DEBRIS = 1.6;
+var IMPACT_DUST_RANGE = 15;
+var IMPACT_DUST_LIFE = 0.5;
+// Beast chunks (FxSystem.meat): two meat reds, and the grey palette mobs.js gives a beast without one.
+var MEAT = ['#7a2a1a', '#a3372a'];
+var GREY_FALLBACK = ['#5b5a62', '#37363c'];
 var RING_SEGMENTS = 28;
 var RING_HALF = Math.tan(Math.PI / RING_SEGMENTS) * 1.03;
 var FACES = [
@@ -694,6 +709,8 @@ class FxSystem {
     this._ax = new Float32Array(9);
     this._nx = new Float32Array(9);
     this.floorAt = null;
+    // Gib palettes per beast palette (meat()).
+    this._meat = new WeakMap();
     this.wind = () => 1;
     this.calm = false;
     // Hit-stop: debris, beasts and projectiles (Game wraps their updates) run at stopScale for stopT real seconds.
@@ -990,9 +1007,17 @@ class FxSystem {
         part.wy = def.turn ? (Math.random() < 0.5 ? -1 : 1) * def.turn * DEG2RAD * (0.6 + Math.random() * 0.8) : 0;
       }
       const rgb = hexToRgb(colors ? colors[(Math.random() * colors.length) | 0] : def.ramp[0]);
-      part.r = rgb[0];
-      part.g = rgb[1];
-      part.b = rgb[2];
+      if (def.grain) {
+        // Each chunk a shade lighter or darker, as the noise grain varies across a beast's voxels.
+        const k = 1 + (Math.random() * 2 - 1) * def.grain;
+        part.r = Math.min(255, rgb[0] * k) | 0;
+        part.g = Math.min(255, rgb[1] * k) | 0;
+        part.b = Math.min(255, rgb[2] * k) | 0;
+      } else {
+        part.r = rgb[0];
+        part.g = rgb[1];
+        part.b = rgb[2];
+      }
       this.live.push(part);
     }
   }
@@ -1107,15 +1132,20 @@ class FxSystem {
       this.live.push(part);
     }
   }
-  // Bullet or melee hit on the world: debris per surface, a short hot star that reads at range, and everything a
-  // little bigger far away so a hit at 40 m is still more than two pixels.
+  // Bullet or melee hit on the world: small debris per surface and a short hot star, as Counter-Strike does. The
+  // particles are opaque voxels, so nothing that sits on the aim point may grow with range: the star and the puff
+  // stay within 1.2x (IMPACT_FAR_PUFF), debris that flies off it within 1.6x, and the dust puff is short and left
+  // out past IMPACT_DUST_RANGE (there it would only be a block over the shooter's own target).
   impact(surface, x, y, z, nx, ny, nz, strength = 1) {
     const dir = [nx + 1e-4, ny + 0.35, nz],
       cam = this.engine.camera.getPosition(),
-      far = clamp(Math.hypot(x - cam.x, y - cam.y, z - cam.z) / 12, 1, 2.4),
+      dist = Math.hypot(x - cam.x, y - cam.y, z - cam.z),
+      far = clamp(dist / 12, 1, IMPACT_FAR_DEBRIS),
+      puff = clamp(dist / 12, 1, IMPACT_FAR_PUFF),
+      dust = dist < IMPACT_DUST_RANGE,
       many = (n) => Math.max(1, Math.round(n * strength));
     if (surface !== 'water') {
-      this.burst('hit', x, y, z, strength >= 1 ? 2 : 1, 0.75 * far, {
+      this.burst('hit', x, y, z, strength >= 1 ? 2 : 1, 0.75 * puff, {
         dir: dir,
         angle: 70,
         speed: 0.35,
@@ -1124,11 +1154,11 @@ class FxSystem {
     }
     if (surface === 'wood') {
       this.burst('chips', x, y, z, many(5), far, { dir: dir, angle: 50, speed: 0.8 });
-      this.burst('dust', x, y, z, 2, 0.6 * far, { dir: dir, angle: 40, colors: ['#c8935a', '#a27440'] });
+      if (dust) this.burst('dust', x, y, z, 1, 0.5 * puff, { dir: dir, angle: 40, life: IMPACT_DUST_LIFE, colors: ['#c8935a', '#a27440'] });
     } else if (surface === 'stone') {
-      this.burst('stone', x, y, z, many(5), far, { dir: dir, angle: 50, speed: 0.8 });
+      this.burst('stone', x, y, z, many(4), 0.7 * far, { dir: dir, angle: 50, speed: 0.8 });
       this.burst('spark', x, y, z, many(4), far, { dir: dir, angle: 55 });
-      this.burst('dust', x, y, z, 2, 0.6 * far, { dir: dir, angle: 40, colors: ['#b9bcc4', '#8f93a0'] });
+      if (dust) this.burst('dust', x, y, z, 1, 0.5 * puff, { dir: dir, angle: 40, life: IMPACT_DUST_LIFE, colors: ['#b9bcc4', '#8f93a0'] });
     } else if (surface === 'metal') {
       this.burst('spark', x, y, z, many(9), 1.2 * far, { dir: dir, angle: 60 });
     } else if (surface === 'water') {
@@ -1138,7 +1168,7 @@ class FxSystem {
       this.burst('leaves', x, y, z, 3, 0.8, { dir: dir, angle: 70 });
     } else {
       this.burst('dirt', x, y, z, many(6), far, { dir: dir, angle: 45 });
-      this.burst('dust', x, y, z, strength >= 1 ? 3 : 1, 0.75 * far, { dir: dir, angle: 35 });
+      if (dust) this.burst('dust', x, y, z, strength >= 1 ? 2 : 1, 0.55 * puff, { dir: dir, angle: 35, life: IMPACT_DUST_LIFE });
     }
   }
   explode(x, y, z, radius = 5, tint = null) {
@@ -1192,15 +1222,27 @@ class FxSystem {
     });
     this.flash(x, y + 1, z, tint || '#ffb060', 9 * scale, radius * 3.4, 0.22);
   }
+  // Colours for chunks of a beast: its three main fur colours (the mob's baked palette, most-used first) and two
+  // meat reds. A beast without a palette (the grey fallback) gets its land's gore and the meat. Cached per palette.
+  meat(fur, gore = null) {
+    if (!fur) return gore ? [...gore.slice(0, 2), ...MEAT] : MEAT;
+    let palette = this._meat.get(fur);
+    if (!palette) {
+      const own = fur.filter((c) => !GREY_FALLBACK.includes(c)).slice(0, 3);
+      palette = own.length ? [...own, ...MEAT] : [...(gore || []).slice(0, 2), ...MEAT];
+      this._meat.set(fur, palette);
+    }
+    return palette;
+  }
   gibs(x, y, z, colors, strength = 1, glowColors = null) {
-    this.burst('gib', x, y, z, Math.round(18 + 14 * strength), 0.8 + strength * 0.5, {
+    this.burst('gib', x, y, z, Math.round(6 + 4 * strength), 0.8 + strength * 0.3, {
       colors: colors,
       radius: 0.3 * strength,
       ball: true,
     });
-    this.burst('dust', x, y - 0.2, z, Math.round(6 + 4 * strength), 1 + strength * 0.4);
+    this.burst('dust', x, y - 0.2, z, Math.round(3 + 2 * strength), 0.8 + strength * 0.3, { life: 0.6 });
     if (glowColors) {
-      this.burst('shard', x, y, z, Math.round(6 + 5 * strength), 0.8 + strength * 0.3, {
+      this.burst('shard', x, y, z, Math.round(3 + 3 * strength), 0.8 + strength * 0.3, {
         colors: glowColors,
       });
     }
@@ -1396,6 +1438,12 @@ class FxSystem {
       part.x += part.vx * dt;
       part.y += part.vy * dt;
       part.z += part.vz * dt;
+      if ((def.grav || def.lie) && part.y < part.fy && part.vy < 0 && this.floorAt) {
+        // The floor was taken under the burst's origin: debris thrown off a cliff face or a slope keeps falling to
+        // the ground where it is now instead of resting in mid-air at the hit's height.
+        const here = this.floorAt(part.x, part.z) + 0.03;
+        if (here < part.fy - 0.05) part.fy = here;
+      }
       if ((def.grav || def.lie) && part.y < part.fy && part.vy < 0) {
         part.y = part.fy;
         if (def.tink && !part.tinked && part.vy < -1.2 && this.onTink) {

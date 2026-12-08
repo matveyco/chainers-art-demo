@@ -332,7 +332,9 @@ for (const how of ['dead', 'frozen']) {
       p = view.holder.getLocalPosition(),
       e = view.holder.getLocalEulerAngles(),
       off = Math.hypot(p.x - view.adsPos.x, p.y - view.adsPos.y, p.z - view.adsPos.z),
-      turn = Math.max(...[e.x, e.y, e.z].map((a) => Math.abs(((a + 540) % 360) - 180)));
+      // the gun's own aimed tilt (VIEW_FIT adsTurn: pitch, yaw, roll as Euler x, y, z) is part of its ADS pose
+      want = view.adsTurn || [0, 0, 0],
+      turn = Math.max(...[e.x - want[1], e.y - want[0], e.z - want[2]].map((a) => Math.abs(((a + 540) % 360) - 180)));
     return { off, turn };
   };
   const aimed = (w, label) => {

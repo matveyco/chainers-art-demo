@@ -23,8 +23,8 @@ var VIEW = {
     sprintOut: 0.35,
     // Seconds after a shot during which the player may not start sprinting again.
     sprintBlock: 0.35,
-    flashFrames: 2,
-    flashTime: 0.045,
+    flashFrames: 3,
+    flashTime: 0.05,
     clickBuffer: 0.2,
     hitPad: 0.05,
     tracerSpeed: 720,
@@ -136,11 +136,15 @@ function recoilPattern(keys) {
     pulls the mouse down against it). The shot index resets after `recoil.reset` s without firing; the aim drifts back
     after `recoil.delay` s at `recoil.rate` = [exponential 1/s, linear deg/s]. `recoil.ads` scales it while aimed.
     Separately `punch` = [pitch, yaw, roll] degrees of view-only punch and `fov` degrees of FOV punch per shot (instant,
-    returns by itself), `shake` = camera trauma, `kick` = [back m, up deg, roll deg] of view-model kick.
+    returns by itself), `shake` = camera trauma, `kick` = [back m, up deg, roll deg] of view-model kick, `kickSpring`
+    (optional) = [rad/s, damping] of that kick's return (heavy guns settle slower; default VIEW.gun.kickSpring).
   - Spread: `spread` = [still, walking, airborne] cone half-angle in degrees. Walking scales with real ground speed
-    (0 at rest, 1 at walk speed 5.4 m/s, more when sprinting or sliding); airborne is added on top. `adsSpread` and a
-    0.8 crouch factor multiply the sum. `bloom` = [deg per shot, max deg, recovery delay s, recovery deg/s]: spraying
-    piles it up, tapping slower than delay + add/rate costs nothing. Shots are centre-weighted (radius = cone × random,
+    above a 1.6 m/s dead zone (0 below it, so a counter-strafe gives a few accurate frames, 1 at walk speed 5.4 m/s,
+    more when sprinting or sliding); airborne is added on top. `adsSpread` multiplies only the still cone and the
+    bloom: aiming never makes running or jumping accurate (scoped Longshot included). A 0.8 crouch factor multiplies
+    the sum. `bloom` = [deg per shot, max deg, recovery delay s, recovery deg/s]: one shot recovers in delay +
+    add/rate, kept at 1.5-2x the fire interval for the semi-autos, so spamming opens the cone and paced taps cost
+    nothing. `fixedMag` keeps the magazine at its modelled size (no upgrade or perk bonus). Shots are centre-weighted (radius = cone × random,
     as Counter-Strike does), so the crosshair gap shows the true edge and most rounds land well inside it.
   - Damage: `dmg` per bullet/pellet/bolt, `falloff` = [start m, end m, floor], `head` multiplies the head zone, `weak`
     multiplies the 2.4 weak-spot factor (HIT_ZONES), `knock` is the shove per trigger pull (all pellets together).
@@ -184,7 +188,11 @@ var WEAPONS = {
     handling: [0.24, 0.12],
     spread: [0.12, 2.4, 6],
     adsSpread: 0.45,
-    bloom: [1.1, 4.5, 0.12, 6],
+    // One shot's bloom takes 0.2 + 1.1 / 4.4 = 0.45 s to recover, 1.5x the 0.30 s fire interval: spamming opens
+    // the cone ~0.66 degrees a shot, a tap every half second keeps the 0.12 degree first shot.
+    bloom: [1.1, 4.5, 0.2, 4.4],
+    // Six chambers: upgrades and perks never add a seventh.
+    fixedMag: true,
     recoil: {
       pattern: recoilPattern([
         [0, 2.4, 0.15],
@@ -204,6 +212,7 @@ var WEAPONS = {
     fov: 1.4,
     shake: 0.12,
     kick: [0.075, 9, 3],
+    kickSpring: [20, 0.6],
     range: 80,
     falloff: [22, 60, 0.55],
     knock: 2,
@@ -316,7 +325,8 @@ var WEAPONS = {
     handling: [0.5, 0.2],
     spread: [4.2, 1.2, 3],
     adsSpread: 0.85,
-    bloom: [0.8, 1.6, 0.2, 5],
+    // One shell's bloom recovers in 0.3 + 0.8 / 2.7 = 0.6 s, 1.7x the 0.35 s interval: a quick second barrel is wider.
+    bloom: [0.8, 1.6, 0.3, 2.7],
     recoil: {
       pattern: [
         [4.5, 0.6],
@@ -332,6 +342,8 @@ var WEAPONS = {
     fov: 4,
     shake: 0.32,
     kick: [0.15, 14, 5],
+    // Heavy guns settle visibly slower than the Nailer's default [26, 0.62].
+    kickSpring: [15, 0.68],
     range: 34,
     falloff: [8, 26, 0.3],
     knock: 7,
@@ -378,6 +390,8 @@ var WEAPONS = {
     rpm: 52,
     auto: false,
     mag: 5,
+    // The modelled five-round box: upgrades and perks never change it.
+    fixedMag: true,
     reserve: 40,
     reload: 2.3,
     handling: [0.62, 0.22],
@@ -403,6 +417,7 @@ var WEAPONS = {
     fov: 2.5,
     shake: 0.24,
     kick: [0.13, 10, 3],
+    kickSpring: [15, 0.7],
     range: 220,
     falloff: [120, 220, 0.8],
     knock: 4,
@@ -449,7 +464,8 @@ var WEAPONS = {
     handling: [0.5, 0.2],
     spread: [0.45, 1.6, 4],
     adsSpread: 0.6,
-    bloom: [0.25, 2.5, 0.12, 6],
+    // One bolt's bloom recovers in 0.2 + 0.25 / 2.5 = 0.3 s, 1.65x the 0.18 s interval: a held trigger opens the cone.
+    bloom: [0.25, 2.5, 0.2, 2.5],
     recoil: {
       pattern: recoilPattern([
         [0, 0.7, 0.1],
@@ -525,6 +541,7 @@ var WEAPONS = {
     fov: 5,
     shake: 0.36,
     kick: [0.17, 12, 4],
+    kickSpring: [14, 0.7],
     speed: 30,
     gravity: 15,
     blast: [5.5, 150],

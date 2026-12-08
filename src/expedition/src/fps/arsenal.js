@@ -20,7 +20,8 @@ function weaponStats(id, level = 1, tune = null, playerStats = null) {
     1,
     Math.round(stats.mag * (stats.magK || 1) * (playerStats ? playerStats.mag : 1) * (level >= 2 ? 1.1 : 1) * (level >= 4 ? 1.1 : 1)),
   );
-  if (base.mag === 1 || base.mag === 2 || base.kind === 'beam') {
+  // Break actions, the beam's charge and the modelled magazines (six chambers, the five-round box) keep their size.
+  if (base.mag === 1 || base.mag === 2 || base.kind === 'beam' || base.fixedMag) {
     stats.mag = Math.round(base.mag * (stats.magK || 1));
   }
   stats.rpm = stats.rpm * (playerStats ? playerStats.rate : 1);
@@ -37,6 +38,8 @@ function weaponStats(id, level = 1, tune = null, playerStats = null) {
 var DEG2RAD = Math.PI / 180;
 var GUN = VIEW.gun;
 var RECOIL_STEP = 1 / 240;
+// Ground speed (m/s) below which the movement spread is zero: about 30 % of walk speed, as Counter-Strike does.
+var MOVE_DEADZONE = 1.6;
 var tmpA = new pc.Vec3();
 var tmpB = new pc.Vec3();
 var tmpRight = new pc.Vec3();
@@ -166,17 +169,34 @@ var LATCH_OPEN = { shotgun: ['y', 22], launcher: ['x', -14], caster: ['y', 65] }
 // Hip framing per gun, in camera space after the gun-FOV scale: hip [right, up, forward(-)] in metres and turn
 // [yaw (muzzle to the left +), pitch (muzzle up +), roll] in degrees. Both fade out as the gun comes up to the
 // sight, so aiming still lines up each gun's `sight` node on the axis. Checked at the game camera: the gun reads
-// bigger than the hands, its side shows, and nothing reaches the near plane.
+// bigger than the hands, its side shows, and nothing reaches the near plane. As in Counter-Strike the muzzle ends
+// in the lower-right third, at least ~7.5 % of the screen height below and right of the crosshair (checked at
+// 800 x 450 at rest and on the kick's peak), so the target, and the ground a lobbed jar lands on, stay in view.
+// `ads` [right, up, forward(-)] moves the aimed pose off the sight and `adsTurn` [yaw, pitch, roll] turns it (both
+// faded in with the aim): further out, lower and tipped up about the grip so the front post still meets the
+// line while the frame behind it drops away and a beast at 10 m stays readable over the barrel.
 var VIEW_FIT = {
   default: { hip: null, turn: [0, 0, 0] },
-  revolver: { hip: [0.15, -0.15, -0.52], turn: [10, 3, -4] },
+  revolver: { hip: [0.15, -0.15, -0.52], turn: [10, 3, -4], ads: [0, -0.03, -0.16], adsTurn: [0, 6, 0] },
   nailer: { hip: [0.16, -0.17, -0.58], turn: [12, 3, -3] },
-  shotgun: { hip: [0.16, -0.17, -0.58], turn: [10, 3, -3] },
-  rifle: { hip: [0.19, -0.2, -0.62], turn: [8, 2, -3] },
-  caster: { hip: [0.14, -0.17, -0.74], turn: [14, 3, -3] },
-  launcher: { hip: [0.16, -0.19, -0.7], turn: [14, 3, -3] },
-  arc: { hip: [0.16, -0.17, -0.6], turn: [12, 3, -3] },
+  shotgun: { hip: [0.2, -0.218, -0.58], turn: [5, 3, -3], ads: [0, -0.045, -0.3], adsTurn: [0, 5, 0] },
+  // higher and tipped muzzle-down about the grip, so the right hand shows on the grip under the scope
+  rifle: { hip: [0.19, -0.135, -0.54], turn: [7, -4, -3] },
+  caster: { hip: [0.205, -0.225, -0.72], turn: [5, 3, -3] },
+  launcher: { hip: [0.22, -0.262, -0.7], turn: [5, 3, -3] },
+  arc: { hip: [0.235, -0.232, -0.6], turn: [1, 3, -3] },
 };
+var NO_OFFSET = [0, 0, 0];
+// First-person sleeve colour against the Chainer's shirt (the third-person body keeps the full colour).
+var SLEEVE_SHADE = 0.75;
+// Muzzle flash size per gun (the heavies flash big) and per rendered frame: [overall, cross / cone length,
+// cone width]. The shot frame is the biggest; after it the hot gas pushes out and thins.
+var FLASH_SIZE = { revolver: 1.2, nailer: 0.85, shotgun: 2.0, rifle: 1.5, launcher: 1.75 };
+var FLASH_FRAMES = [
+  [1, 1, 1],
+  [0.8, 1.25, 0.8],
+  [0.55, 1.5, 0.6],
+];
 // The screen shape VIEW_FIT is framed for (width / height).
 var HIP_ASPECT = 16 / 9;
 // How far (metres) the kick may push an aimed gun back towards the eye from its ADS position.
@@ -306,6 +326,9 @@ class ViewModel {
                   ? colors.skinDark
                   : colors.skin;
           tinted.diffuse = new pc.Color().fromString(color);
+          // The sleeve and its cuff sit in the gun's shadow, nearest the eye: a step darker than the shirt, so the
+          // hands and the gun lead the eye (cuff = shirt x 0.7 from Game, then this).
+          if (matName.startsWith('tint_sleeve') || matName.startsWith('tint_cuff')) tinted.diffuse.mulScalar(SLEEVE_SHADE);
           tinted.gloss = 0.1;
           tinted.update();
           meshInstance.material = tinted;
@@ -322,7 +345,12 @@ class ViewModel {
       this.glowMats = mats;
     }
     const sightPos = this.parts.sight ? this.parts.sight.getLocalPosition() : new pc.Vec3(0, 0.12, 0);
-    this.adsPos = new pc.Vec3(sightPos.x, -sightPos.y, -VIEW.adsBack + sightPos.z);
+    // The aimed pose: the sight on the axis, moved and turned by the gun's VIEW_FIT ads / adsTurn (re-equip after
+    // live-tuning them).
+    const fit = VIEW_FIT[weaponId] || VIEW_FIT.default,
+      adsOff = fit.ads || NO_OFFSET;
+    this.adsPos = new pc.Vec3(sightPos.x + adsOff[0], -sightPos.y + adsOff[1], -VIEW.adsBack + sightPos.z + adsOff[2]);
+    this.adsTurn = fit.adsTurn || NO_OFFSET;
     this.muzzleLocal = this.parts.muzzle ? null : new pc.Vec3(0, 0.05, 0.5);
     this._buildFlash(def);
     engine.toViewLayer(holder);
@@ -414,10 +442,11 @@ class ViewModel {
     }
     flash.enabled = false;
   }
-  // The painted flash (textures/muzzle.png, 4 frames of 64 px): a front star facing back down the barrel (frames 0
-  // and 1, rolled in 90 degree steps) and two crossed side cones along the barrel (frames 2 and 3, u = 0 at the
-  // muzzle). Alpha-tested and unlit on the view-model layer, drawn over the gun; the frames are picked
-  // at random on every shot (see Arsenal._animate).
+  // The painted flash (textures/muzzle.png, 4 frames of 64 px): facing back down the barrel a cross of four flame
+  // petals round a small white-hot core (the star frames 0 and 1, shrunk), and along the barrel a cone of hot gas,
+  // two crossed side cones (frames 2 and 3, u = 0 at the muzzle). Alpha-tested and unlit on the view-model layer,
+  // drawn over the gun; the variants are picked at random on every shot and play out over three frames (see
+  // Arsenal._animate).
   _buildFlashCards(sheet) {
     sheet.addressU = pc.ADDRESS_CLAMP_TO_EDGE;
     sheet.addressV = pc.ADDRESS_CLAMP_TO_EDGE;
@@ -467,11 +496,43 @@ class ViewModel {
         node.enabled = false;
         return node;
       },
-      F = 0.085,
+      F = 0.034,
       L = 0.24,
-      W = 0.06;
-    // front stars, in the plane across the bore
-    this.flashFront = [0, 1].map((frame) => card(frame, [[-F, -F, 0.005, 0, 0], [F, -F, 0.005, 1, 0], [F, F, 0.005, 1, 1], [-F, F, 0.005, 0, 1]]));
+      W = 0.06,
+      P = 0.12,
+      PW = 0.046;
+    // The front: a cross of four flame petals (the side-cone frames, u = 0 at the bore) in the plane across the
+    // bore, each tipped a little forward so the cross opens like a cone, round a small white-hot core (the star
+    // frame, shrunk). Two variants, the petals of unequal length so no two shots look alike.
+    this.flashFront = [
+      [2, [1, 0.72, 0.92, 0.66]],
+      [3, [0.78, 1, 0.7, 0.95]],
+    ].map(([frame, lengths], variant) => {
+      const set = ent('flash_cross');
+      flash.addChild(set);
+      const core = card(variant, [[-F, -F, 0.004, 0, 0], [F, -F, 0.004, 1, 0], [F, F, 0.004, 1, 1], [-F, F, 0.004, 0, 1]]);
+      core.reparent(set);
+      core.enabled = true;
+      lengths.forEach((k, i) => {
+        const a = (i * Math.PI) / 2,
+          ux = Math.cos(a),
+          uy = Math.sin(a),
+          vx = -uy,
+          vy = ux,
+          len = P * k,
+          tip = 0.004 + len * 0.35,
+          petal = card(frame, [
+            [-vx * PW, -vy * PW, 0.006, 0, 0],
+            [ux * len - vx * PW, uy * len - vy * PW, tip, 1, 0],
+            [ux * len + vx * PW, uy * len + vy * PW, tip, 1, 1],
+            [vx * PW, vy * PW, 0.006, 0, 1],
+          ]);
+        petal.reparent(set);
+        petal.enabled = true;
+      });
+      set.enabled = false;
+      return set;
+    });
     // side cones: one card in the bore's vertical plane, one in its horizontal plane
     this.flashSide = [2, 3].map((frame) => {
       const holder = ent('flash_side');
@@ -1088,20 +1149,23 @@ class Arsenal {
     }
   }
   // Cone half-angle in degrees for the next shot (the HUD draws exactly this).
+  // Aiming tightens only the still cone and the bloom; moving and jumping are added after it, so a scoped or
+  // aimed shot on the move is as wild as from the hip (Counter-Strike's AWP: stop to shoot). Below MOVE_DEADZONE
+  // the player counts as standing, so a counter-strafe gives a few accurate frames, not one.
   _spread(weapon) {
     const player = this.player,
       acc = weapon.spread,
       speed = player.sliding > 0 ? Math.max(player.speed, PLAYER.walk * 1.4) : player.speed,
-      walkK = clamp((speed - 0.3) / (PLAYER.walk - 0.3), 0, 1.5);
-    let cone = acc[0] + acc[1] * walkK;
+      walkK = clamp((speed - MOVE_DEADZONE) / (PLAYER.walk - MOVE_DEADZONE), 0, 1.5);
+    let move = acc[1] * walkK;
     if (!player.onGround) {
-      cone += acc[2] * (0.6 + 0.4 * Math.min(1, walkK));
+      move += acc[2] * (0.6 + 0.4 * Math.min(1, walkK));
     }
-    cone += this.bloom;
+    let cone = (acc[0] + this.bloom) * lerp(1, weapon.adsSpread ?? 0.5, this.ads) + move;
     if (player.crouching && player.sliding <= 0) {
       cone *= 0.8;
     }
-    return cone * lerp(1, weapon.adsSpread ?? 0.5, this.ads);
+    return cone;
   }
   get spread() {
     const weapon = this.W;
@@ -1291,8 +1355,10 @@ class Arsenal {
           speed: 0.6,
         });
       }
-      // The flash light sits half a metre out so it lights the world and only grazes the gun.
+      // The flash light sits half a metre out so it lights the world and only grazes the gun; a second, short one
+      // just behind the muzzle pulses on the gun and the hands.
       fx.flash(muzzle.x + aim.x * 0.5, muzzle.y + aim.y * 0.5, muzzle.z + aim.z * 0.5, '#ffb35a', heavy ? 6 : weapon.auto ? 2.4 : 3.8, 12, 0.07);
+      if (!this.scoped) fx.flash(muzzle.x - aim.x * 0.08, muzzle.y + 0.04, muzzle.z - aim.z * 0.08, '#ffc070', heavy ? 2.6 : weapon.auto ? 1 : 1.8, 0.9, 0.05);
       if (weapon.id === 'nailer') {
         this._ejectCasing(view, 'brass');
       }
@@ -1304,6 +1370,7 @@ class Arsenal {
       });
       fx.flash(muzzle.x + aim.x * 0.5, muzzle.y + aim.y * 0.5, muzzle.z + aim.z * 0.5, weapon.tracer, 3.5, 11, 0.08);
       if (weapon.kind === 'lob') {
+        fx.flash(muzzle.x - aim.x * 0.08, muzzle.y + 0.04, muzzle.z - aim.z * 0.08, '#ffc070', 2.6, 0.9, 0.06);
         fx.burst('gunsmoke', muzzle.x + aim.x * 0.5, muzzle.y + aim.y * 0.5, muzzle.z + aim.z * 0.5, 5, 2.2, {
           dir: [aim.x, aim.y + 0.3, aim.z],
           angle: 30,
@@ -1410,7 +1477,7 @@ class Arsenal {
       });
       if (mob.colors && mob.colors.length) {
         fx.burst('gib', hitX, hitY, hitZ, pellets > 1 ? 1 : 2, 0.45, {
-          colors: mob.colors,
+          colors: fx.meat ? fx.meat(mob.colors, mob.gore) : mob.colors,
           dir: [-dir.x, 0.6, -dir.z],
           angle: 50,
           speed: 0.6,
@@ -2015,7 +2082,8 @@ class Arsenal {
       parts = view.parts,
       rest = view.rest,
       fovK = Math.tan(player.fovBase * 0.5 * DEG2RAD) / Math.tan(VIEW.gunFov * 0.5 * DEG2RAD),
-      kickSpring = GUN.kickSpring,
+      // Heavy guns carry their own slower, softer return (config WEAPONS.<id>.kickSpring).
+      kickSpring = weapon.kickSpring || GUN.kickSpring,
       partSpring = GUN.partSpring;
     if (fovK !== this._K) {
       this._K = fovK;
@@ -2050,12 +2118,16 @@ class Arsenal {
       aspect = device && device.height > 0 ? device.width / device.height : HIP_ASPECT,
       narrow = clamp(aspect / HIP_ASPECT, 0.6, 1),
       hip = fit.hip || weapon.hip || VIEW.hip;
-    let x = lerp(hip[0] * narrow, view.adsPos.x, this.ads),
-      posY = lerp(hip[1], view.adsPos.y, this.ads),
-      posZ = lerp(hip[2] * (1 + (1 - narrow) * 0.5), view.adsPos.z, this.ads),
-      pitch = fit.turn[1] * fitK,
-      yaw = fit.turn[0] * fitK,
-      roll = fit.turn[2] * fitK;
+    const adsX = view.adsPos.x,
+      adsY = view.adsPos.y,
+      adsZ = view.adsPos.z;
+    let x = lerp(hip[0] * narrow, adsX, this.ads),
+      posY = lerp(hip[1], adsY, this.ads),
+      posZ = lerp(hip[2] * (1 + (1 - narrow) * 0.5), adsZ, this.ads),
+      adsTurn = view.adsTurn,
+      pitch = fit.turn[1] * fitK + adsTurn[1] * this.ads,
+      yaw = fit.turn[0] * fitK + adsTurn[0] * this.ads,
+      roll = fit.turn[2] * fitK + adsTurn[2] * this.ads;
     x += Math.cos(bobPhase) * 0.014 * bobW - sway.x.x * 0.003 * hipK;
     posY +=
       Math.sin(bobPhase * 2) * 0.012 * bobW +
@@ -2073,7 +2145,7 @@ class Arsenal {
     const kickZ = kick.z.x * lerp(1, 0.3, this.ads);
     posZ += kickZ;
     posY += kickZ * 0.18;
-    if (this.ads > 0) posZ = Math.min(posZ, view.adsPos.z + ADS_KICK_ROOM + (1 - this.ads) * 0.5);
+    if (this.ads > 0) posZ = Math.min(posZ, adsZ + ADS_KICK_ROOM + (1 - this.ads) * 0.5);
     pitch += kick.p.x * lerp(1, 0.4, this.ads);
     roll += kick.r.x;
     yaw += kick.y.x;
@@ -2235,7 +2307,8 @@ class Arsenal {
         }
       }
     }
-    // Muzzle flash: at least GUN.flashFrames rendered frames, the first one full size.
+    // Muzzle flash: GUN.flashFrames rendered frames (at least), sized per gun. The shot frame is full size; then the
+    // core shrinks while the cross and the gas cone stretch out and thin (FLASH_FRAMES), the way a flash blooms.
     view.flashT -= dt;
     const flashOn = (view.flashT > 0 || view.flashN > 0) && !scoped;
     if (view.flash.enabled !== flashOn) {
@@ -2243,20 +2316,24 @@ class Arsenal {
     }
     if (flashOn) {
       const firstFrame = view.flashN >= GUN.flashFrames,
-        base = weapon.pellets > 1 ? 1.75 : weapon.id === 'rifle' ? 1.5 : weapon.id === 'launcher' ? 1.3 : weapon.id === 'nailer' ? 0.8 : weapon.kind === 'bullet' ? 1.1 : 0.9,
-        scale = base * (0.85 + Math.random() * 0.35) * (firstFrame ? 1 : 0.62);
+        frame = FLASH_FRAMES[Math.min(FLASH_FRAMES.length - 1, GUN.flashFrames - view.flashN)];
+      if (firstFrame) view.flashJit = 0.88 + Math.random() * 0.28;
+      const scale = (FLASH_SIZE[weapon.id] || (weapon.kind === 'bullet' ? 1.1 : 0.9)) * (view.flashJit || 1) * frame[0];
       view.flash.setLocalScale(scale, scale, scale);
       if (view.flashFront) {
-        // Painted cards: a new front star and side cone on the shot frame, the front rolled in 90 degree steps.
+        // Painted cards: a new cross and side cone on the shot frame, the cross square to the screen give or take
+        // a few degrees.
         if (firstFrame) {
           const front = Math.random() < 0.5 ? 0 : 1,
             side = Math.random() < 0.5 ? 0 : 1;
           view.flashFront.forEach((c, i) => (c.enabled = i === front));
           view.flashSide.forEach((c, i) => (c.enabled = i === side));
-          view.flashFront[front].setLocalEulerAngles(0, 0, ((Math.random() * 4) | 0) * 90);
+          view.flashFront[front].setLocalEulerAngles(0, 0, ((Math.random() * 4) | 0) * 90 + (Math.random() - 0.5) * 24);
           view.flashSide[side].setLocalEulerAngles(0, 0, Math.random() * 90);
-          view.flashSide[side].setLocalScale(1, 1, 0.8 + Math.random() * 0.5);
+          view.flashSideK = 0.85 + Math.random() * 0.45;
         }
+        for (const c of view.flashFront) if (c.enabled) c.setLocalScale(frame[1], frame[1], 1);
+        for (const c of view.flashSide) if (c.enabled) c.setLocalScale(frame[2] * 0.85, frame[2] * 0.85, (view.flashSideK || 1) * frame[1]);
       } else {
         view.flash.setLocalEulerAngles(0, 0, Math.random() * 360);
         view.flashTongue.setLocalScale(1, 1, 0.7 + Math.random() * 0.7);
