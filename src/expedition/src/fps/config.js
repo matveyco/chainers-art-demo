@@ -1429,6 +1429,9 @@ var JOBS = {
 // pack/every: roaming packs (fewer, bigger than before). wave/waveGap/holdCap: the beacon
 // hold-out, where the horde comes in announced waves. maxAlive caps *awake* beasts for packs
 // and summons (idle guards elsewhere on the map do not count).
+// waveWait: from threat 4 a wave that is due waits until no more than this many beasts are awake
+// (the last wave never waits), so waves land, are fought, then breathe. fodderCap: the most of the
+// land's fodder a hold-out wave tops the field up to (a Shardling is a 28 + 24 blast).
 var THREAT = {
   guard: [0, 9, 13, 18, 24, 31],
   pack: [0, 8, 11, 15, 19, 24],
@@ -1444,6 +1447,8 @@ var THREAT = {
   wave: [0, 13, 18, 24, 30, 36],
   waveGap: [0, 9.5, 9, 8.5, 8, 7.5],
   holdCap: [0, 20, 24, 27, 30, 32],
+  waveWait: [0, 0, 0, 0, 13, 14],
+  fodderCap: [0, 0, 0, 0, 10, 10],
 };
 var SOLO_BONUS = {
   scrap: 1.5,
