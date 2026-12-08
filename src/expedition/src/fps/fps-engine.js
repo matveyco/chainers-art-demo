@@ -89,6 +89,19 @@ class FpsEngine extends EngineBase {
     app.root.addChild(camera);
     this.camera = camera;
     this.sun.light.layers = [...this.sun.light.layers, viewLayer.id];
+    // A fill on the gun and hands only (view layer), from above and in front: it gives back the light a land's
+    // look takes away, so the grade darkens the world and not the weapon (setViewFill; off at the outpost).
+    const viewFill = ent('viewfill');
+    viewFill.addComponent('light', {
+      type: 'directional',
+      color: new pc.Color(1, 0.95, 0.88),
+      intensity: 0,
+      castShadows: false,
+      layers: [viewLayer.id],
+    });
+    viewFill.setLocalEulerAngles(55, -20, 0);
+    camera.addChild(viewFill);
+    this.viewFill = viewFill;
     this.rig = {
       cur: new pc.Vec3(),
       target: new pc.Vec3(),
@@ -237,12 +250,28 @@ class FpsEngine extends EngineBase {
     }
     return this._lutTex;
   }
+  // How strong the view fill is and its colour (rgb 0-1), set by the season controller from the land's light.
+  setViewFill(intensity, color) {
+    const light = this.viewFill && this.viewFill.light;
+    if (!light) {
+      return;
+    }
+    light.intensity = intensity;
+    if (color) {
+      light.color = (this._fillCol || (this._fillCol = new pc.Color())).set(color[0], color[1], color[2]);
+    }
+  }
+  // Moves a model onto the view layer. Its mesh instances are flagged (uViewModel = 1, the world's materials say 0),
+  // so the shaders it shares with the world can tell the gun and hands apart (no snow settles on them).
   toViewLayer(root) {
     walkTree(root, (node) => {
       if (node.render) {
         node.render.layers = [this.viewLayer.id];
         node.render.castShadows = false;
         node.render.receiveShadows = false;
+        for (const mi of node.render.meshInstances || []) {
+          mi.setParameter('uViewModel', 1);
+        }
       }
     });
   }

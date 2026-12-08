@@ -327,6 +327,8 @@ SEASONS.amber = land('autumn', {
     shadows: [-0.01, 0, 0.035],
     highlights: [0.02, 0.015, -0.015],
   },
+  // the woods' rare pools: brown-green under the trees, not the bright blue of the outpost
+  waterTint: '#9a917a',
   wind: 1.4,
 });
 // Overcast green-grey: the sun is a smear behind cloud, shadows are soft, the fog sits low and close and the
@@ -344,7 +346,8 @@ SEASONS.greenmarsh = land('summer', {
     exposure: 1,
     tint: [0.96, 1, 0.98],
     contrast: 0.2,
-    saturation: 0.76,
+    // (any greyer and the green crabs and the croc sink into the green-grey ground)
+    saturation: 0.8,
     shadows: [-0.01, 0.012, 0.01],
     highlights: [0, 0.005, 0.005],
   },

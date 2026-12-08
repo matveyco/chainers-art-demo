@@ -103,6 +103,8 @@ var SFX_BASE_VOLUME = {
   pain_m: 0.65,
   pain_l: 0.8,
   pain_boss: 0.9,
+  pain_shard: 0.65,
+  pain_shard_l: 0.8,
   death_s: 0.7,
   death_m: 0.8,
   death_l: 0.95,
@@ -154,6 +156,8 @@ var SFX_JITTER = {
   pain_m: [0.1, 0.2],
   pain_l: [0.08, 0.15],
   pain_boss: [0.05, 0.1],
+  pain_shard: [0.1, 0.2],
+  pain_shard_l: [0.08, 0.15],
   death_s: [0.1, 0.15],
   death_m: [0.08, 0.12],
   death_l: [0.06, 0.1],
@@ -163,6 +167,26 @@ var SFX_JITTER = {
   kamikaze_whine: [0.08, 0.1],
 };
 var MAX_VOICES_PER_SOUND = 5;
+// Synthesised sounds cannot be stopped once started, so the busy ones are thinned out instead: at most `max` of
+// them ringing at once (each counted for `hold` seconds, about its length) and none closer than `gap` seconds to
+// the last. A pack of Shardlings, a stampede or a shotgun volley into a crowd stays a sound, not a chorus.
+var SYNTH_LIMIT = {
+  kamikaze_whine: { max: 2, hold: 0.9, gap: 0.3 },
+  stomp_l: { max: 3, hold: 0.2, gap: 0.08 },
+  stomp_boss: { max: 2, hold: 0.34, gap: 0.15 },
+  wu_bite: { max: 3, hold: 0.42, gap: 0.06 },
+  pain_s: { max: 3, hold: 0.14, gap: 0.04 },
+  pain_m: { max: 3, hold: 0.22, gap: 0.05 },
+  pain_l: { max: 2, hold: 0.34, gap: 0.08 },
+  pain_boss: { max: 1, hold: 0.6, gap: 0.3 },
+  pain_crystal: { max: 3, hold: 0.25, gap: 0.05 },
+  pain_shard: { max: 3, hold: 0.25, gap: 0.05 },
+  pain_shard_l: { max: 2, hold: 0.36, gap: 0.08 },
+  death_s: { max: 4, hold: 0.35, gap: 0.03 },
+  shatter_s: { max: 4, hold: 0.3, gap: 0.03 },
+  sting_elite: { max: 1, hold: 1.3, gap: 0.6 },
+  sting_boss: { max: 1, hold: 2.3, gap: 1 },
+};
 // Layers under each gun's sample: a synthesised low thump [start Hz, seconds, gain], a short dry mechanical snap
 // [band Hz, seconds, gain] and how much of the shot goes to the echo (the tail). Every shot is also pitched
 // ±4 % at random. `heavy` drops the thump an extra fifth for double shells and full charges.
@@ -188,6 +212,7 @@ class AudioManager {
     this.buffers = /* @__PURE__ */ new Map();
     this.loading = /* @__PURE__ */ new Map();
     this.voices = {};
+    this.synthBusy = {};
     this.lx = 0;
     this.lz = 0;
     this.lyaw = 0;
@@ -339,16 +364,16 @@ class AudioManager {
       rate = (opts.rate || 1) * (vary ? 1 + (Math.random() * 2 - 1) * vary[0] : 1),
       gain = vol * (vary ? 1 - Math.random() * vary[1] : 1),
       send = opts.send ?? SFX_SEND[name] ?? 0;
-    if (!this.files.has(name)) {
-      this._synth(name, gain, opts.pan || 0, rate, send);
+    if (!this.files.has(name) || !this.buffers.get(name)) {
+      if (this.files.has(name)) {
+        this._load(name);
+      }
+      if (this._synthFree(name, c.currentTime)) {
+        this._synth(name, gain, opts.pan || 0, rate, send);
+      }
       return;
     }
     const buf = this.buffers.get(name);
-    if (!buf) {
-      this._load(name);
-      this._synth(name, gain, opts.pan || 0, rate, send);
-      return;
-    }
     const list = this.voices[name] || (this.voices[name] = []);
     if (list.length >= MAX_VOICES_PER_SOUND) {
       const old = list.shift();
@@ -384,6 +409,34 @@ class AudioManager {
     };
     src.start();
     list.push(src);
+  }
+  // Whether a synthesised `name` may start now (SYNTH_LIMIT); books it if so.
+  _synthFree(name, now) {
+    const limit = SYNTH_LIMIT[name];
+    if (!limit) {
+      return true;
+    }
+    const busy = this.synthBusy[name] || (this.synthBusy[name] = { ends: [], last: -1e9 });
+    busy.ends = busy.ends.filter((t) => t > now);
+    if (busy.ends.length >= limit.max || now - busy.last < limit.gap) {
+      return false;
+    }
+    busy.ends.push(now + limit.hold);
+    busy.last = now;
+    return true;
+  }
+  // A musical cue tied to something in the world (an elite's or a boss's stinger): full strength at any distance,
+  // leaning only a little towards where it came from.
+  cue(name, x, z, vol = 1) {
+    const dx = x - this.lx,
+      dz = z - this.lz,
+      dist = Math.hypot(dx, dz),
+      pan = dist < 1 ? 0 : ((dx * Math.cos(this.lyaw) - dz * Math.sin(this.lyaw)) / dist) * 0.3;
+    this.play(name, {
+      vol: vol,
+      pan: pan,
+      send: SFX_SEND[name] || 0,
+    });
   }
   at(name, x, z, vol = 1, radius = 70) {
     const dx = x - this.lx,
@@ -1181,6 +1234,21 @@ class AudioManager {
         band(0.2, 0.2, 3600, 12, 0.01);
         voice({ freq: 160, to: 110, dur: 0.2, type: 'square', gain: 0.2, lp: 700 });
         hiss({ dur: 0.12, gain: 0.2, bp: 5000, q: 2 });
+        break;
+      // A living crystal beast hurt: the crack of pain_crystal over a grunt (mid) or a groan (big).
+      case 'pain_shard':
+        band(0.18, 0.22, 2600, 12);
+        band(0.14, 0.14, 3900, 12, 0.01);
+        voice({ freq: 160, to: 108, dur: 0.22, gain: 0.45, attack: 0.012, lp: 950, q: 2, am: [26, 0.4] });
+        tone(68, 0.16, 'sine', 0.55, 0, 0.7);
+        hiss({ dur: 0.1, gain: 0.15, bp: 4800, q: 2 });
+        break;
+      case 'pain_shard_l':
+        band(0.26, 0.24, 2100, 12);
+        band(0.2, 0.16, 3300, 12, 0.015);
+        voice({ freq: 112, to: 74, dur: 0.36, gain: 0.52, attack: 0.02, lp: 760, q: 2.5, am: [20, 0.45] });
+        tone(52, 0.25, 'sine', 0.7, 0, 0.7);
+        hiss({ dur: 0.14, gain: 0.18, bp: 4200, q: 2 });
         break;
       // Death, by size: the voice falls away and the body hits the ground; crystal beasts shatter.
       case 'death_s':

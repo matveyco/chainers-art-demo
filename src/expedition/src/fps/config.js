@@ -1330,7 +1330,7 @@ var ZONES = {
     look: 'greenmarsh',
     icon: 'ui_season_summer',
     tier: 2,
-    fog: [7, 92],
+    fog: [12, 100],
     trees: 0.7,
     water: 0.16,
     boss: 'snapper',

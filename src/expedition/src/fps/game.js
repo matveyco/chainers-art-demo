@@ -53,6 +53,10 @@ var MOB_SOUNDS = {
     mid: 'pain_m',
     big: 'pain_l',
     boss: 'pain_boss',
+    // Shardfall's living crystal beasts crack as they yelp (and shatter when they die)
+    crystal_small: 'pain_crystal',
+    crystal_mid: 'pain_shard',
+    crystal_big: 'pain_shard_l',
     still_big: 'pain_crystal',
   },
   death: {
@@ -66,6 +70,11 @@ var MOB_SOUNDS = {
   },
   step: { big: 'stomp_l', boss: 'stomp_boss' },
 };
+// Cues that are music more than a sound in the world: heard at full strength wherever the beast is, leaning a
+// little towards it (the banner shows at the same moment).
+var MOB_STINGERS = new Set(['intro']);
+// The shortest time between two footfalls of one beast (s): a charge or a fast gait would otherwise drum.
+var STEP_GAP = { big: 0.26, boss: 0.34 };
 var mobSize = (mob) => {
   const def = mob.def;
   return def.boss ? 'boss' : def.elite || mob.alpha || def.hp >= 400 ? 'big' : def.hp >= 120 ? 'mid' : 'small';
@@ -282,8 +291,12 @@ class Game {
     };
     mobs.cb.sfx = (cue, mob) => {
       const sound = mobSound(cue, mob);
-      if (sound) {
-        sfx.at(sound, mob.x, mob.z, mob.def.boss ? 1.3 : mob.def.elite ? 1 : 0.7);
+      if (!sound) return;
+      const vol = mob.def.boss ? 1.3 : mob.def.elite ? 1 : 0.7;
+      if (MOB_STINGERS.has(cue)) {
+        sfx.cue(sound, mob.x, mob.z, vol);
+      } else {
+        sfx.at(sound, mob.x, mob.z, vol);
       }
     };
     mobs.cb.boom = (mob, x, y, z, radius, dmg) => {
@@ -1131,15 +1144,22 @@ class Game {
     hud.frame(dt);
     input.endFrame();
   }
-  // Footfalls of the big beasts: one per half stride of their walk cycle (mob.gait), while they move on the ground.
+  // Footfalls of the big beasts (elites, bosses, alphas of 400 hp or more): one per half stride of their walk cycle
+  // (mob.gait) while they walk on the ground, never closer than STEP_GAP on game time. None while charging, leaping
+  // or reeling: the charge has its own roar, and a fast gait would turn the steps into a drum roll.
   _beastSteps() {
     for (const mob of this.mobs.list) {
-      if (!mob.alive || !(mob.def.boss || mob.def.elite || mob.alpha)) continue;
-      const foot = Math.floor(mob.gait * 2);
-      if (mob.stepN !== undefined && foot !== mob.stepN && mob.moveK > 0.25 && !(mob.air > 0)) {
-        this.mobs.cb.sfx('step', mob);
-      }
+      if (!mob.alive || !(mob.def.boss || mob.def.elite || (mob.alpha && mob.maxHp >= 400))) continue;
+      const foot = Math.floor(mob.gait * 2),
+        stepped = mob.stepN !== undefined && foot !== mob.stepN;
       mob.stepN = foot;
+      if (!stepped || mob.moveK <= 0.25 || mob.air > 0 || this.time < (mob.stepT || 0)) continue;
+      const state = mob.state,
+        kind = mob.atk && mob.atk.kind;
+      if (state === 'stun' || state === 'stagger' || state === 'dying' || (state === 'attack' && (kind === 'charge' || kind === 'leap')))
+        continue;
+      mob.stepT = this.time + STEP_GAP[mob.def.boss ? 'boss' : 'big'];
+      this.mobs.cb.sfx('step', mob);
     }
   }
   _actors() {
