@@ -1,0 +1,96 @@
+{
+ "image": "muzzle.png",
+ "size": [
+  256,
+  64
+ ],
+ "frame": 64,
+ "frames": [
+  {
+   "name": "front_a",
+   "index": 0,
+   "px": [
+    0,
+    0,
+    64,
+    64
+   ],
+   "uv": [
+    0.0,
+    0,
+    0.25,
+    1
+   ],
+   "content_px": [
+    54,
+    62
+   ],
+   "description": "front view, 4 long + 4 short spikes"
+  },
+  {
+   "name": "front_b",
+   "index": 1,
+   "px": [
+    64,
+    0,
+    64,
+    64
+   ],
+   "uv": [
+    0.25,
+    0,
+    0.5,
+    1
+   ],
+   "content_px": [
+    48,
+    52
+   ],
+   "description": "front view, X-rotated ragged star"
+  },
+  {
+   "name": "side_a",
+   "index": 2,
+   "px": [
+    128,
+    0,
+    64,
+    64
+   ],
+   "uv": [
+    0.5,
+    0,
+    0.75,
+    1
+   ],
+   "content_px": [
+    62,
+    48
+   ],
+   "description": "side view, stubby cone, barrel at the left edge, fires to +u"
+  },
+  {
+   "name": "side_b",
+   "index": 3,
+   "px": [
+    192,
+    0,
+    64,
+    64
+   ],
+   "uv": [
+    0.75,
+    0,
+    1.0,
+    1
+   ],
+   "content_px": [
+    64,
+    38
+   ],
+   "description": "side view, long narrow cone with split tip, barrel at the left edge"
+  }
+ ],
+ "filter": "nearest",
+ "blend": "additive (rgb * alpha) or alpha-tested opaque card"
+}

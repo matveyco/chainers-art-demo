@@ -1,0 +1,562 @@
+{
+ "image": "decals.png",
+ "size": [
+  256,
+  256
+ ],
+ "cell": 64,
+ "cols": 4,
+ "rows": 4,
+ "filter": "nearest (mag NEAREST, min NEAREST_MIPMAP_NEAREST or no mips), clamp per cell",
+ "alpha": "binary (0 or 255): alpha test at 0.5 or alpha blend; colours are final (not tinted)",
+ "uv_note": "uv = [u0, v0, u1, v1] with v up (v = 1 - y / 256); px = [x, y, w, h] from the top-left",
+ "variants": {
+  "hole_wood": [
+   "hole_wood_a",
+   "hole_wood_b"
+  ],
+  "hole_stone": [
+   "hole_stone_a",
+   "hole_stone_b"
+  ],
+  "hole_dirt": [
+   "hole_dirt_a",
+   "hole_dirt_b"
+  ],
+  "hole_metal": [
+   "hole_metal_a",
+   "hole_metal_b"
+  ],
+  "splat_woods": [
+   "splat_woods_a",
+   "splat_woods_b"
+  ],
+  "splat_marsh": [
+   "splat_marsh_a",
+   "splat_marsh_b"
+  ],
+  "splat_shard": [
+   "splat_shard_a",
+   "splat_shard_b"
+  ]
+ },
+ "cells": [
+  {
+   "name": "hole_wood_a",
+   "index": 0,
+   "col": 0,
+   "row": 0,
+   "px": [
+    0,
+    0,
+    64,
+    64
+   ],
+   "uv": [
+    0.0,
+    0.75,
+    0.25,
+    1.0
+   ],
+   "content_px": [
+    35,
+    37
+   ],
+   "palette": [
+    "#1a1412",
+    "#33200f",
+    "#4c2f17",
+    "#7a4a1f",
+    "#a27440",
+    "#c99a5e"
+   ],
+   "world_size_m": 0.22,
+   "description": "bullet hole in wood, splinters"
+  },
+  {
+   "name": "hole_wood_b",
+   "index": 1,
+   "col": 1,
+   "row": 0,
+   "px": [
+    64,
+    0,
+    64,
+    64
+   ],
+   "uv": [
+    0.25,
+    0.75,
+    0.5,
+    1.0
+   ],
+   "content_px": [
+    36,
+    35
+   ],
+   "palette": [
+    "#1a1412",
+    "#33200f",
+    "#4c2f17",
+    "#7a4a1f",
+    "#a27440",
+    "#c99a5e"
+   ],
+   "world_size_m": 0.22,
+   "description": "bullet hole in wood, splinters"
+  },
+  {
+   "name": "hole_stone_a",
+   "index": 2,
+   "col": 2,
+   "row": 0,
+   "px": [
+    128,
+    0,
+    64,
+    64
+   ],
+   "uv": [
+    0.5,
+    0.75,
+    0.75,
+    1.0
+   ],
+   "content_px": [
+    31,
+    35
+   ],
+   "palette": [
+    "#1a1412",
+    "#3a3834",
+    "#615f56",
+    "#888677",
+    "#a7a597",
+    "#c9c7b8"
+   ],
+   "world_size_m": 0.22,
+   "description": "bullet hole in stone, chips and cracks"
+  },
+  {
+   "name": "hole_stone_b",
+   "index": 3,
+   "col": 3,
+   "row": 0,
+   "px": [
+    192,
+    0,
+    64,
+    64
+   ],
+   "uv": [
+    0.75,
+    0.75,
+    1.0,
+    1.0
+   ],
+   "content_px": [
+    35,
+    32
+   ],
+   "palette": [
+    "#1a1412",
+    "#3a3834",
+    "#615f56",
+    "#888677",
+    "#a7a597",
+    "#c9c7b8"
+   ],
+   "world_size_m": 0.22,
+   "description": "bullet hole in stone, chips and cracks"
+  },
+  {
+   "name": "hole_dirt_a",
+   "index": 4,
+   "col": 0,
+   "row": 1,
+   "px": [
+    0,
+    64,
+    64,
+    64
+   ],
+   "uv": [
+    0.0,
+    0.5,
+    0.25,
+    0.75
+   ],
+   "content_px": [
+    31,
+    29
+   ],
+   "palette": [
+    "#24170f",
+    "#3e2a1a",
+    "#5e4128",
+    "#7b5a3c",
+    "#987555",
+    "#b08c66"
+   ],
+   "world_size_m": 0.22,
+   "description": "bullet impact in dirt/ground, soil clods"
+  },
+  {
+   "name": "hole_dirt_b",
+   "index": 5,
+   "col": 1,
+   "row": 1,
+   "px": [
+    64,
+    64,
+    64,
+    64
+   ],
+   "uv": [
+    0.25,
+    0.5,
+    0.5,
+    0.75
+   ],
+   "content_px": [
+    35,
+    38
+   ],
+   "palette": [
+    "#24170f",
+    "#3e2a1a",
+    "#5e4128",
+    "#7b5a3c",
+    "#987555",
+    "#b08c66"
+   ],
+   "world_size_m": 0.22,
+   "description": "bullet impact in dirt/ground, soil clods"
+  },
+  {
+   "name": "hole_metal_a",
+   "index": 6,
+   "col": 2,
+   "row": 1,
+   "px": [
+    128,
+    64,
+    64,
+    64
+   ],
+   "uv": [
+    0.5,
+    0.5,
+    0.75,
+    0.75
+   ],
+   "content_px": [
+    28,
+    29
+   ],
+   "palette": [
+    "#141416",
+    "#2a2c31",
+    "#3a3d44",
+    "#5e6268",
+    "#8d9498",
+    "#b4bbbd",
+    "#e4e8e8"
+   ],
+   "world_size_m": 0.22,
+   "description": "bullet hole in metal, bright petalled rim"
+  },
+  {
+   "name": "hole_metal_b",
+   "index": 7,
+   "col": 3,
+   "row": 1,
+   "px": [
+    192,
+    64,
+    64,
+    64
+   ],
+   "uv": [
+    0.75,
+    0.5,
+    1.0,
+    0.75
+   ],
+   "content_px": [
+    33,
+    33
+   ],
+   "palette": [
+    "#141416",
+    "#2a2c31",
+    "#3a3d44",
+    "#5e6268",
+    "#8d9498",
+    "#b4bbbd",
+    "#e4e8e8"
+   ],
+   "world_size_m": 0.22,
+   "description": "bullet hole in metal, bright petalled rim"
+  },
+  {
+   "name": "scorch",
+   "index": 8,
+   "col": 0,
+   "row": 2,
+   "px": [
+    0,
+    128,
+    64,
+    64
+   ],
+   "uv": [
+    0.0,
+    0.25,
+    0.25,
+    0.5
+   ],
+   "content_px": [
+    59,
+    62
+   ],
+   "palette": [
+    "#120e0c",
+    "#1e1714",
+    "#2a2622",
+    "#3a3532",
+    "#8e4a12",
+    "#c97a14"
+   ],
+   "world_size_m": 1.8,
+   "description": "scorch mark: soot with ember flecks"
+  },
+  {
+   "name": "crater",
+   "index": 9,
+   "col": 1,
+   "row": 2,
+   "px": [
+    64,
+    128,
+    64,
+    64
+   ],
+   "uv": [
+    0.25,
+    0.25,
+    0.5,
+    0.5
+   ],
+   "content_px": [
+    62,
+    59
+   ],
+   "palette": [
+    "#1e1714",
+    "#2a2622",
+    "#3b2a1c",
+    "#523921",
+    "#7b553a",
+    "#987555",
+    "#c09a6c"
+   ],
+   "world_size_m": 2.2,
+   "description": "blast crater ring with thrown rubble"
+  },
+  {
+   "name": "splat_woods_a",
+   "index": 10,
+   "col": 2,
+   "row": 2,
+   "px": [
+    128,
+    128,
+    64,
+    64
+   ],
+   "uv": [
+    0.5,
+    0.25,
+    0.75,
+    0.5
+   ],
+   "content_px": [
+    54,
+    53
+   ],
+   "palette": [
+    "#260c0c",
+    "#3a1414",
+    "#4f1c1e",
+    "#6b2a1e",
+    "#8a3a2a",
+    "#b0564a"
+   ],
+   "world_size_m": 1.1,
+   "description": "woods beast blood, dark red-brown"
+  },
+  {
+   "name": "splat_woods_b",
+   "index": 11,
+   "col": 3,
+   "row": 2,
+   "px": [
+    192,
+    128,
+    64,
+    64
+   ],
+   "uv": [
+    0.75,
+    0.25,
+    1.0,
+    0.5
+   ],
+   "content_px": [
+    54,
+    52
+   ],
+   "palette": [
+    "#260c0c",
+    "#3a1414",
+    "#4f1c1e",
+    "#6b2a1e",
+    "#8a3a2a",
+    "#b0564a"
+   ],
+   "world_size_m": 1.1,
+   "description": "woods beast blood, dark red-brown"
+  },
+  {
+   "name": "splat_marsh_a",
+   "index": 12,
+   "col": 0,
+   "row": 3,
+   "px": [
+    0,
+    192,
+    64,
+    64
+   ],
+   "uv": [
+    0.0,
+    0.0,
+    0.25,
+    0.25
+   ],
+   "content_px": [
+    53,
+    55
+   ],
+   "palette": [
+    "#121309",
+    "#1f2014",
+    "#2f2f22",
+    "#3f4a12",
+    "#5e6c1f",
+    "#8f9a42"
+   ],
+   "world_size_m": 1.1,
+   "description": "marsh beast goo, olive-black"
+  },
+  {
+   "name": "splat_marsh_b",
+   "index": 13,
+   "col": 1,
+   "row": 3,
+   "px": [
+    64,
+    192,
+    64,
+    64
+   ],
+   "uv": [
+    0.25,
+    0.0,
+    0.5,
+    0.25
+   ],
+   "content_px": [
+    54,
+    53
+   ],
+   "palette": [
+    "#121309",
+    "#1f2014",
+    "#2f2f22",
+    "#3f4a12",
+    "#5e6c1f",
+    "#8f9a42"
+   ],
+   "world_size_m": 1.1,
+   "description": "marsh beast goo, olive-black"
+  },
+  {
+   "name": "splat_shard_a",
+   "index": 14,
+   "col": 2,
+   "row": 3,
+   "px": [
+    128,
+    192,
+    64,
+    64
+   ],
+   "uv": [
+    0.5,
+    0.0,
+    0.75,
+    0.25
+   ],
+   "content_px": [
+    51,
+    54
+   ],
+   "palette": [
+    "#2c2a37",
+    "#0e4f4e",
+    "#126a68",
+    "#1c968d",
+    "#3fe0d0",
+    "#7cffef",
+    "#d4fff8"
+   ],
+   "world_size_m": 1.1,
+   "description": "shard beast: shattered teal crystal shards"
+  },
+  {
+   "name": "splat_shard_b",
+   "index": 15,
+   "col": 3,
+   "row": 3,
+   "px": [
+    192,
+    192,
+    64,
+    64
+   ],
+   "uv": [
+    0.75,
+    0.0,
+    1.0,
+    0.25
+   ],
+   "content_px": [
+    53,
+    51
+   ],
+   "palette": [
+    "#2c2a37",
+    "#0e4f4e",
+    "#126a68",
+    "#1c968d",
+    "#3fe0d0",
+    "#7cffef",
+    "#d4fff8"
+   ],
+   "world_size_m": 1.1,
+   "description": "shard beast: shattered teal crystal shards"
+  }
+ ]
+}
