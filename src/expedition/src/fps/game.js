@@ -100,32 +100,137 @@ class Game {
   }
   _wire() {
     const { mobs: mobs, shots: shots, player: player, arsenal: arsenal, hud: hud, sfx: sfx, fx: fx } = this;
+    // ---- Hit feedback, merged. Every damage event the player causes inside one volley (a trigger pull with all its
+    // pellets and pierces, a blast, a beam tick, a swing) is summed per beast, then confirmed once: one number per
+    // beast, one hit marker, one sound, one flinch.
+    const ZONE_RANK = { body: 0, armor: 1, head: 2, weak: 2 };
+    let volley = null,
+      depth = 0,
+      lastSound = -1,
+      lastRank = -1;
+    const confirm = (entries) => {
+      let rank = -1,
+        marker = '',
+        audible = false,
+        big = null;
+      for (const e of entries) {
+        const kind = e.killed ? 'kill' : e.crit ? 'crit' : e.zone === 'armor' ? 'armor' : '',
+          r = e.killed ? 3 : e.crit ? 2 : e.zone === 'armor' ? 1 : 0;
+        if (!e.quiet || e.killed || Math.random() < 0.35) {
+          hud.number(e.x, e.y + 0.3, e.z, e.dealt, kind, e.mob);
+        }
+        if (r > rank) {
+          rank = r;
+          marker = kind;
+        }
+        audible = audible || !e.quiet || e.killed;
+        const mob = e.mob;
+        // A flinch you can see, by the share of health this volley took (elites and bosses less).
+        if (e.target) {
+          // Range targets: confirmed like a beast, no flinch (they squash on every hit already).
+        } else if (mob.alive) {
+          const share = e.dealt / Math.max(1, mob.maxHp || e.dealt),
+            weight = mob.def.boss ? 0.25 : mob.def.elite ? 0.5 : 1;
+          mob.flinchV = (mob.flinchV || 0) + clamp(share * 900, e.quiet ? 15 : 60, 320) * weight * (e.crit ? 1.3 : 1);
+        } else if (e.killed && (mob.def.elite || mob.def.boss || (mob.maxHp || 0) >= 300)) {
+          big = mob;
+        }
+      }
+      hud.hitmarker(marker);
+      // One sound per volley; a weaker one inside 30 ms of a stronger one is dropped (pellets, direct hit + blast).
+      const now = this.time;
+      if (audible && !(now - lastSound < 0.03 && rank <= lastRank)) {
+        lastSound = now;
+        lastRank = rank;
+        if (rank === 3) {
+          sfx.play('kill_thump');
+          sfx.play('kill', { vol: 0.7 });
+        } else if (rank === 2) {
+          sfx.play('hit_dink');
+          sfx.play('crit', { vol: 0.4 });
+        } else if (rank === 1) {
+          sfx.play('hit_clank');
+          sfx.play('armor', { vol: 0.6 });
+        } else {
+          sfx.play('hit_tick');
+          sfx.play('hit', { vol: 0.55 });
+        }
+      }
+      // A short hit-stop on big kills: beasts, debris and projectiles freeze; the player and the gun do not.
+      if (big) {
+        fx.hitStop(big.def.boss ? 0.11 : 0.065, 0.05);
+      }
+    };
+    const beginVolley = () => {
+        if (!depth++) volley = new Map();
+      },
+      endVolley = () => {
+        if (depth <= 0 || --depth) return;
+        const merged = volley;
+        volley = null;
+        if (merged.size) confirm([...merged.values()]);
+      };
     mobs.cb.hurt = (mob, dealt, zone, killed, crit, hit) => {
       const byPlayer = hit && hit.owner === player;
       if (hit && hit.dot) {
-        hud.number(mob.x, mob.y + mob.def.size[1] * mob.sc, mob.z, dealt, 'armor');
+        hud.number(mob.x, mob.y + mob.def.size[1] * mob.sc, mob.z, dealt, 'armor', mob);
         return;
       }
       if (!byPlayer) {
         return;
       }
-      const style = killed ? 'kill' : zone === 'armor' ? 'armor' : crit ? 'crit' : '';
-      if (!hit.quiet || killed || Math.random() < 0.35) {
-        hud.number(hit.x ?? mob.x, (hit.y ?? mob.y + 1) + 0.3, hit.z ?? mob.z, dealt, style);
-      }
-      hud.hitmarker(style);
-      if (!hit.quiet || killed) {
-        sfx.play(killed ? 'kill' : zone === 'armor' ? 'armor' : crit ? 'crit' : 'hit');
-      }
       if (this.run) {
         this.run.dmgDone += dealt;
+      }
+      const entry = volley && volley.get(mob);
+      if (entry) {
+        entry.dealt += dealt;
+        entry.killed = entry.killed || killed;
+        entry.crit = entry.crit || crit;
+        entry.quiet = entry.quiet && !!hit.quiet;
+        if ((ZONE_RANK[zone] || 0) > (ZONE_RANK[entry.zone] || 0)) entry.zone = zone;
+        return;
+      }
+      const fresh = {
+        mob,
+        dealt,
+        zone,
+        killed,
+        crit,
+        quiet: !!hit.quiet,
+        x: hit.x ?? mob.x,
+        y: hit.y ?? mob.y + 1,
+        z: hit.z ?? mob.z,
+      };
+      if (volley) {
+        volley.set(mob, fresh);
+      } else {
+        confirm([fresh]);
+      }
+    };
+    // Outpost range targets join the same merge: one number, one marker and one sound per target per pull.
+    this._targetHit = (ref, dealt, x, y, z, quiet = false) => {
+      const entry = volley && volley.get(ref);
+      if (entry) {
+        entry.dealt += dealt;
+        entry.quiet = entry.quiet && quiet;
+        return;
+      }
+      const fresh = { mob: ref, target: true, dealt, zone: 'body', killed: false, crit: false, quiet, x, y, z };
+      if (volley) {
+        volley.set(ref, fresh);
+      } else {
+        confirm([fresh]);
       }
     };
     mobs.cb.kill = (mob, hit, centre) => {
       if (this.run) {
         this.run.onKill(mob, hit, centre);
       }
-      sfx.at('kill', mob.x, mob.z, 1);
+      // The player's own kills are confirmed by the kill thump already; others are heard where they fall.
+      if (!hit || hit.owner !== player) {
+        sfx.at('kill', mob.x, mob.z, 1);
+      }
       if (mob.def.elite || mob.def.boss) {
         fx.shake(0.4);
       }
@@ -152,6 +257,7 @@ class Game {
     };
     shots.onHitMob = (shot, hit, x, y, z) => {
       if (shot.dmg > 0) {
+        beginVolley();
         const result = mobs.damage(hit.mob, shot.dmg, {
           zone: hit.zone,
           part: hit.part,
@@ -167,6 +273,7 @@ class Game {
           knock: 1.5,
           slow: player.stats.tar ? 1.6 : 0,
         });
+        endVolley();
         fx.burst(result.crit ? 'crit' : 'energy', x, y, z, 6, 1, {
           colors: result.crit ? void 0 : [shot.color, '#fffbe8'],
         });
@@ -192,6 +299,7 @@ class Game {
         }
         return;
       }
+      beginVolley();
       mobs.blast(x, y, z, radius, dmg, {
         owner: player,
         weapon: shot.W ? shot.W.id : null,
@@ -199,6 +307,12 @@ class Game {
         burn: shot.pool ? 8 : 0,
         slow: shot.pool ? 3 : 0,
       });
+      endVolley();
+      // Scorch where a player's blast went off on the ground.
+      const below = this.level.solids.ray(x, y + 0.5, z, 0, -1, 0, 2, 'shot');
+      if (below && below.ground) {
+        fx.decal('scorch', below.x, below.y, below.z, below.nx, below.ny, below.nz, Math.min(1.6, radius * 0.4), null);
+      }
       const dist = Math.hypot(player.pos.x - x, player.pos.y + 0.9 - y, player.pos.z - z);
       if (dist < radius * 0.75) {
         player.hurt(dmg * 0.22 * (1 - dist / radius), x, z, 'blast');
@@ -253,22 +367,34 @@ class Game {
       sfx.play('revive');
       this.applyStats();
     };
-    arsenal.cb.shot = (weapon, count, hits, kills, quiet) => {
-      if (!quiet || Math.random() < 0.6) {
-        sfx.play(weapon.sfx, {
-          vol: quiet ? 0.5 : 1,
-        });
+    arsenal.cb.shot = (weapon, count, hits, kills, quiet, heavy = 1) => {
+      if (quiet) {
+        // Beam ticks: the hum carries it, a crackle now and then.
+        if (Math.random() < 0.3) {
+          sfx.play(weapon.sfx, { vol: 0.35 });
+        }
+      } else {
+        sfx.gunshot(weapon.sfx, { heavy: heavy });
       }
       this._tip('fire');
     };
     arsenal.cb.reload = () => {
-      sfx.play('reload');
       this._tip('reload');
     };
+    // Reload key frames: magazine out / in, rack, cylinder, shells, break-action, bolt.
+    // The recorded reload sample is layered under the key frame that seats the rounds.
+    arsenal.cb.key = (name, gunId, seat) => {
+      sfx.play('rl_' + name);
+      if (seat) sfx.play('reload', { vol: 0.45 });
+    };
+    arsenal.cb.volley = (begin) => (begin ? beginVolley() : endVolley());
+    arsenal.cb.impact = (surface, x, y, z) => sfx.at('imp_' + surface, x, z, 0.9);
+    arsenal.cb.beam = (on) => sfx.hum(on);
+    fx.onTink = (x, y, z) => sfx.at('shell', x, z, 0.5);
     arsenal.cb.dry = () => sfx.play('dry');
     arsenal.cb.swap = () => sfx.play('swap');
-    arsenal.cb.melee = () => {};
-    arsenal.cb.sfx = (sound) => sfx.play(sound);
+    arsenal.cb.melee = () => sfx.play('melee');
+    arsenal.cb.sfx = (sound, x, z) => (x === void 0 ? sfx.play(sound) : sfx.at(sound, x, z, 1));
     arsenal.cb.throw = () => sfx.play('throw');
     arsenal.cb.heal = (amount) => {
       sfx.play('heal');
@@ -619,15 +745,15 @@ class Game {
       ref = {
         hurt: (dmg, source) => {
           this.fx.squash(body, 0.12, 0.25);
-          this.hud.number(
+          // Merged per pull with the beast hits (_wire); number, marker and sound come from there.
+          this._targetHit(
+            ref,
+            dmg,
             source && source.x !== void 0 ? source.x : pos.x,
-            (source && source.y) || pos.y + 1.4,
+            ((source && source.y) || pos.y + 1.4) - 0.3,
             source && source.z !== void 0 ? source.z : pos.z,
-            Math.round(dmg),
-            '',
+            !!(source && source.quiet),
           );
-          this.hud.hitmarker('');
-          this.sfx.play('hit');
           this.fx.burst(
             'chips',
             (source && source.x) || pos.x,
@@ -929,7 +1055,8 @@ class Game {
       player.update(step);
       arsenal.update(step);
       squad.update(step);
-      mobs.update(step);
+      // Beasts run on the hit-stop clock (fx.worldScale); shots.update scales all but the player's own shots.
+      mobs.update(step * this.fx.worldScale);
       shots.update(step);
       if (this.run) {
         this.run.update(step);

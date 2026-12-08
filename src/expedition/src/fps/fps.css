@@ -91,12 +91,42 @@ body {
   top: -1.5px;
   border-radius: 50%;
 }
+#f-cross u {
+  position: absolute;
+  left: calc(-1px - var(--gap));
+  top: calc(-1px - var(--gap));
+  width: calc(var(--gap) * 2);
+  height: calc(var(--gap) * 2);
+  border: 2px solid #fffbe8b3;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px #28140680, inset 0 0 0 1px #28140680;
+  display: none;
+}
+#f-cross.ring u {
+  display: block;
+}
+#f-cross.ring i:not(:nth-child(5)) {
+  height: 6px;
+  width: 2px;
+}
+#f-cross.ring i:nth-child(3),
+#f-cross.ring i:nth-child(4) {
+  width: 6px;
+  height: 2px;
+}
+#f-cross.on i {
+  background: #ff6a4a;
+}
+#f-cross.on u {
+  border-color: #ff6a4ab3;
+}
 #f-cross.hide-lines i:not(:nth-child(5)) {
   opacity: 0;
 }
 #f-cross.gone {
   opacity: 0;
 }
+/* Hit markers: shape, size and colour per kind (opacity and scale are driven from hud.js). */
 #f-hitm {
   position: absolute;
   left: 50%;
@@ -104,55 +134,73 @@ body {
   width: 0;
   height: 0;
   opacity: 0;
+  --len: 10px;
+  --thick: 2px;
+  --off: 6px;
+  --col: #fffbe8;
 }
 #f-hitm i {
   position: absolute;
-  width: 12px;
-  height: 2.5px;
-  background: #fffbe8;
-  box-shadow: 0 0 0 1px #281406b3;
+  left: 0;
+  top: calc(var(--thick) / -2);
+  width: var(--len);
+  height: var(--thick);
+  background: var(--col);
+  box-shadow: 0 0 0 1px #1a0c04cc;
   transform-origin: 0 50%;
 }
 #f-hitm i:nth-child(1) {
-  transform: rotate(45deg) translate(7px);
+  transform: rotate(45deg) translate(var(--off));
 }
 #f-hitm i:nth-child(2) {
-  transform: rotate(135deg) translate(7px);
+  transform: rotate(135deg) translate(var(--off));
 }
 #f-hitm i:nth-child(3) {
-  transform: rotate(225deg) translate(7px);
+  transform: rotate(225deg) translate(var(--off));
 }
 #f-hitm i:nth-child(4) {
-  transform: rotate(315deg) translate(7px);
+  transform: rotate(315deg) translate(var(--off));
 }
-#f-hitm.crit i {
-  background: #ffd75a;
-  width: 15px;
+#f-hitm b {
+  position: absolute;
+  display: none;
+  left: -5px;
+  top: -5px;
+  width: 10px;
+  height: 10px;
+  box-sizing: border-box;
+  border: 2px solid var(--col);
+  box-shadow: 0 0 0 1px #1a0c04cc, inset 0 0 0 1px #1a0c04cc;
 }
-#f-hitm.kill i {
-  background: #ff6a4a;
-  width: 17px;
-  height: 3px;
+#f-hitm.head {
+  --len: 13px;
+  --thick: 2.5px;
+  --off: 7px;
+  --col: #ffd23f;
 }
-#f-hitm.armor i {
-  background: #9fd0ee;
+#f-hitm.head b {
+  display: block;
+  transform: rotate(45deg) scale(0.75);
 }
-#f-hitm.go {
-  animation: f-hitm 0.22s ease-out;
+#f-hitm.armor {
+  --len: 7px;
+  --thick: 3px;
+  --off: 9px;
+  --col: #9fd0ee;
 }
-@keyframes f-hitm {
-  0% {
-    opacity: 1;
-    transform: scale(1.5);
-  }
-  60% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  to {
-    opacity: 0;
-    transform: scale(0.9);
-  }
+#f-hitm.armor b {
+  display: block;
+  left: -9px;
+  top: -9px;
+  width: 18px;
+  height: 18px;
+  border-style: dashed;
+}
+#f-hitm.kill {
+  --len: 18px;
+  --thick: 3.5px;
+  --off: 8px;
+  --col: #ff4b2b;
 }
 #f-vital {
   position: absolute;
@@ -849,15 +897,16 @@ body {
   white-space: nowrap;
 }
 .f-dn.crit {
-  color: #ffd75a;
-  font-size: 27px;
+  color: #ffd23f;
+  font-size: 26px;
 }
 .f-dn.armor {
   color: #9fd0ee;
   font-size: 16px;
 }
 .f-dn.kill {
-  color: #ff8a6a;
+  color: #ff6a3c;
+  font-size: 28px;
 }
 .f-mark {
   position: absolute;

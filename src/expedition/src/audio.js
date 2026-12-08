@@ -14,6 +14,25 @@ var SFX_BASE_VOLUME = {
   kill: 0.55,
   armor: 0.5,
   armor_break: 0.8,
+  hit_tick: 0.5,
+  hit_dink: 0.7,
+  hit_clank: 0.65,
+  kill_thump: 0.9,
+  rl_mag_out: 0.55,
+  rl_mag_in: 0.7,
+  rl_rack: 0.7,
+  rl_bolt_back: 0.6,
+  rl_bolt_fwd: 0.65,
+  rl_cyl_open: 0.55,
+  rl_cyl_close: 0.65,
+  rl_shell_in: 0.5,
+  rl_break_open: 0.6,
+  rl_break_close: 0.75,
+  imp_wood: 0.45,
+  imp_stone: 0.45,
+  imp_metal: 0.5,
+  imp_ground: 0.4,
+  imp_water: 0.4,
   step: 0.24,
   jump: 0.35,
   land: 0.5,
@@ -75,8 +94,29 @@ var SFX_JITTER = {
   bite: [0.1, 0.2],
   alert: [0.12, 0.2],
   kill: [0.08, 0.1],
+  hit_tick: [0.06, 0.15],
+  hit_dink: [0.02, 0.05],
+  hit_clank: [0.06, 0.1],
+  rl_shell_in: [0.06, 0.15],
+  imp_wood: [0.12, 0.3],
+  imp_stone: [0.12, 0.3],
+  imp_metal: [0.1, 0.3],
+  imp_ground: [0.12, 0.3],
+  imp_water: [0.12, 0.3],
 };
 var MAX_VOICES_PER_SOUND = 5;
+// Layers under each gun's sample: a synthesised low thump [start Hz, seconds, gain], a short dry mechanical snap
+// [band Hz, seconds, gain] and how much of the shot goes to the echo (the tail). Every shot is also pitched
+// ±4 % at random. `heavy` drops the thump an extra fifth for double shells and full charges.
+var GUN_LAYERS = {
+  shot_revolver: { thump: [150, 0.16, 0.9], snap: [3200, 0.03, 0.35], tail: 0.38 },
+  shot_nailer: { thump: [190, 0.07, 0.45], snap: [4200, 0.018, 0.25], tail: 0.18 },
+  shot_shotgun: { thump: [105, 0.3, 1.2], snap: [1500, 0.05, 0.4], tail: 0.5 },
+  shot_rifle: { thump: [120, 0.26, 1.1], snap: [3600, 0.035, 0.4], tail: 0.6 },
+  shot_caster: { thump: [210, 0.1, 0.4], snap: [5200, 0.02, 0.2], tail: 0.25 },
+  shot_launcher: { thump: [85, 0.3, 1.1], snap: [900, 0.06, 0.35], tail: 0.5 },
+  shot_arc: { thump: [0, 0, 0], snap: [7000, 0.015, 0.12], tail: 0.1 },
+};
 class AudioManager {
   constructor() {
     this.ctx = null;
@@ -174,6 +214,24 @@ class AudioManager {
       g.connect(compressor);
       this.bus[k] = g;
     }
+    // Echo send: the tail of shots and blasts, a darkened slap-back off the land. Returns into the sfx bus.
+    const echo = c.createGain(),
+      delay = c.createDelay(1),
+      feedback = c.createGain(),
+      dark = c.createBiquadFilter(),
+      wet = c.createGain();
+    delay.delayTime.value = 0.12;
+    feedback.gain.value = 0.34;
+    dark.type = 'lowpass';
+    dark.frequency.value = 1700;
+    wet.gain.value = 0.55;
+    echo.connect(delay);
+    delay.connect(dark);
+    dark.connect(feedback);
+    feedback.connect(delay);
+    dark.connect(wet);
+    wet.connect(this.bus.sfx);
+    this.bus.echo = echo;
     return c;
   }
   _load(name) {
@@ -219,17 +277,18 @@ class AudioManager {
     if (vol < 0.02) {
       return;
     }
-    const vary = SFX_JITTER[name],
+    const vary = opts.exact ? null : SFX_JITTER[name],
       rate = (opts.rate || 1) * (vary ? 1 + (Math.random() * 2 - 1) * vary[0] : 1),
-      gain = vol * (vary ? 1 - Math.random() * vary[1] : 1);
+      gain = vol * (vary ? 1 - Math.random() * vary[1] : 1),
+      send = opts.send || 0;
     if (!this.files.has(name)) {
-      this._synth(name, gain, opts.pan || 0, rate);
+      this._synth(name, gain, opts.pan || 0, rate, send);
       return;
     }
     const buf = this.buffers.get(name);
     if (!buf) {
       this._load(name);
-      this._synth(name, gain, opts.pan || 0, rate);
+      this._synth(name, gain, opts.pan || 0, rate, send);
       return;
     }
     const list = this.voices[name] || (this.voices[name] = []);
@@ -253,6 +312,12 @@ class AudioManager {
     }
     src.connect(g);
     out.connect(this.bus.sfx);
+    if (send > 0) {
+      const tail = c.createGain();
+      tail.gain.value = send;
+      out.connect(tail);
+      tail.connect(this.bus.echo);
+    }
     src.onended = () => {
       const i = list.indexOf(src);
       if (i >= 0) {
@@ -274,7 +339,73 @@ class AudioManager {
     this.play(name, {
       vol: vol * falloff,
       pan: pan,
+      send: name === 'explode' ? 0.45 : 0,
     });
+  }
+  // A player gunshot in layers: the gun's sample pitched ±4 %, a low thump that falls in pitch, a dry mechanical
+  // snap, and an echo send for the tail. `heavy` (> 1) for both barrels or a full charge.
+  gunshot(name, opts = {}) {
+    const c = this._ctx();
+    if (!this._on || !c || c.state !== 'running') {
+      return;
+    }
+    const layers = GUN_LAYERS[name] || { thump: [140, 0.15, 0.8], snap: [3000, 0.03, 0.3], tail: 0.3 },
+      vol = opts.vol ?? 1,
+      heavy = opts.heavy || 1,
+      rate = 1 + (Math.random() * 2 - 1) * 0.04,
+      base = (SFX_BASE_VOLUME[name] ?? 0.8) * vol * 0.8;
+    this.play(name, { vol: vol * Math.min(1.25, heavy), rate: rate, send: layers.tail, exact: true });
+    const [freq, dur, gain] = layers.thump;
+    if (gain > 0) {
+      this._tone((freq * rate) / Math.sqrt(heavy), dur * Math.sqrt(heavy), 'sine', gain * base * Math.min(1.4, heavy), 0, 0.32, 0, layers.tail * 0.5);
+    }
+    const [band, snapDur, snapGain] = layers.snap;
+    this._band(snapDur, snapGain * base, band * rate, 1.4, 0, 0, 0);
+  }
+  // The arc's continuous hum while the beam is on. Call with true every frame; it fades out by itself when the
+  // calls stop (a pause, a panel), or at once with false.
+  hum(on) {
+    const c = this._ctx();
+    if (!c) {
+      return;
+    }
+    clearTimeout(this._humKeep);
+    if (on) {
+      this._humKeep = setTimeout(() => this.hum(false), 150);
+    }
+    if (on && !this._hum && this._on && c.state === 'running') {
+      const g = c.createGain(),
+        lp = c.createBiquadFilter(),
+        a = c.createOscillator(),
+        b = c.createOscillator(),
+        wobble = c.createOscillator(),
+        depth = c.createGain();
+      a.type = 'sawtooth';
+      a.frequency.value = 96;
+      b.type = 'square';
+      b.frequency.value = 193;
+      wobble.frequency.value = 13;
+      depth.gain.value = 500;
+      lp.type = 'lowpass';
+      lp.frequency.value = 1300;
+      lp.Q.value = 4;
+      wobble.connect(depth);
+      depth.connect(lp.frequency);
+      a.connect(lp);
+      b.connect(lp);
+      lp.connect(g);
+      g.gain.value = 0;
+      // bus.sfx already applies the sfx volume.
+      g.gain.setTargetAtTime(0.11, c.currentTime, 0.03);
+      g.connect(this.bus.sfx);
+      for (const o of [a, b, wobble]) o.start();
+      this._hum = { g, nodes: [a, b, wobble] };
+    } else if (!on && this._hum) {
+      const hum = this._hum;
+      this._hum = null;
+      hum.g.gain.setTargetAtTime(0, c.currentTime, 0.04);
+      setTimeout(() => hum.nodes.forEach((o) => o.stop()), 300);
+    }
   }
   music(name) {
     this.want.music = name;
@@ -339,7 +470,7 @@ class AudioManager {
       }
     }
   }
-  _tone(freq, dur, type, gain, delay = 0, sweep = 0, pan = 0) {
+  _tone(freq, dur, type, gain, delay = 0, sweep = 0, pan = 0, send = 0) {
     const c = this.ctx,
       t = c.currentTime + delay,
       osc = c.createOscillator(),
@@ -352,13 +483,12 @@ class AudioManager {
     g.gain.setValueAtTime(gain * 0.5, t);
     g.gain.exponentialRampToValueAtTime(1e-3, t + dur);
     osc.connect(g);
-    this._out(g, pan);
+    this._out(g, pan, send);
     osc.start(t);
     osc.stop(t + dur + 0.02);
   }
-  _noise(dur, gain, delay = 0, lowpass = 4e3, highpass = 100, pan = 0) {
-    const c = this.ctx,
-      t = c.currentTime + delay;
+  _noiseBuffer() {
+    const c = this.ctx;
     if (!this._nb) {
       const buf = c.createBuffer(1, c.sampleRate, c.sampleRate),
         data = buf.getChannelData(0);
@@ -367,6 +497,32 @@ class AudioManager {
       }
       this._nb = buf;
     }
+    return this._nb;
+  }
+  // A short burst of band-passed noise: clicks, clacks and snaps of metal parts.
+  _band(dur, gain, freq, q = 1.5, delay = 0, pan = 0, send = 0) {
+    const c = this.ctx,
+      t = c.currentTime + delay,
+      src = c.createBufferSource(),
+      bp = c.createBiquadFilter(),
+      g = c.createGain();
+    src.buffer = this._noiseBuffer();
+    src.loop = true;
+    bp.type = 'bandpass';
+    bp.frequency.value = freq;
+    bp.Q.value = q;
+    g.gain.setValueAtTime(gain, t);
+    g.gain.exponentialRampToValueAtTime(1e-3, t + dur);
+    src.connect(bp);
+    bp.connect(g);
+    this._out(g, pan, send);
+    src.start(t, Math.random());
+    src.stop(t + dur + 0.02);
+  }
+  _noise(dur, gain, delay = 0, lowpass = 4e3, highpass = 100, pan = 0, send = 0) {
+    const c = this.ctx,
+      t = c.currentTime + delay;
+    this._noiseBuffer();
     const src = c.createBufferSource();
     src.buffer = this._nb;
     src.loop = true;
@@ -383,23 +539,30 @@ class AudioManager {
     src.connect(lpf);
     lpf.connect(hpf);
     hpf.connect(g);
-    this._out(g, pan);
+    this._out(g, pan, send);
     src.start(t, Math.random());
     src.stop(t + dur + 0.02);
   }
-  _out(node, pan) {
+  _out(node, pan, send = 0) {
+    let out = node;
     if (pan && this.ctx.createStereoPanner) {
       const panner = this.ctx.createStereoPanner();
       panner.pan.value = pan;
       node.connect(panner);
-      panner.connect(this.bus.sfx);
-    } else {
-      node.connect(this.bus.sfx);
+      out = panner;
+    }
+    out.connect(this.bus.sfx);
+    if (send > 0 && this.bus.echo) {
+      const tail = this.ctx.createGain();
+      tail.gain.value = send;
+      out.connect(tail);
+      tail.connect(this.bus.echo);
     }
   }
-  _synth(name, vol, pan, rate) {
-    const tone = (freq, dur, type, gain, delay, sweep) => this._tone(freq * rate, dur, type, gain * vol, delay, sweep, pan),
-      noise = (dur, gain, delay, lowpass, highpass) => this._noise(dur, gain * vol, delay, lowpass, highpass, pan);
+  _synth(name, vol, pan, rate, send = 0) {
+    const tone = (freq, dur, type, gain, delay, sweep) => this._tone(freq * rate, dur, type, gain * vol, delay, sweep, pan, send),
+      noise = (dur, gain, delay, lowpass, highpass) => this._noise(dur, gain * vol, delay, lowpass, highpass, pan, send),
+      band = (dur, gain, freq, q = 1.5, delay = 0) => this._band(dur, gain * vol, freq * rate, q, delay, pan, send);
     if (name.startsWith('shot_')) {
       const gun = name.slice(5);
       if (gun === 'shotgun') {
@@ -437,6 +600,93 @@ class AudioManager {
       return;
     }
     switch (name) {
+      // Hit confirmation: body tick, head/weak-spot "dink", armour clank, kill thump.
+      case 'hit_tick':
+        tone(1850, 0.028, 'triangle', 0.55);
+        band(0.02, 0.35, 4200, 2);
+        break;
+      case 'hit_dink':
+        tone(1760, 0.3, 'sine', 0.75);
+        tone(2640, 0.22, 'sine', 0.45);
+        tone(3520, 0.07, 'triangle', 0.25);
+        band(0.015, 0.3, 6000, 2);
+        break;
+      case 'hit_clank':
+        tone(620, 0.14, 'triangle', 0.45, 0, 0.92);
+        tone(1153, 0.11, 'square', 0.16);
+        tone(1697, 0.09, 'triangle', 0.3);
+        band(0.05, 0.45, 2600, 3);
+        break;
+      case 'kill_thump':
+        tone(98, 0.36, 'sine', 1.4, 0, 0.42);
+        noise(0.2, 0.55, 0, 900, 40);
+        tone(660, 0.05, 'triangle', 0.28, 0.015, 0.6);
+        break;
+      // Reload key frames.
+      case 'rl_mag_out':
+        band(0.05, 0.6, 1800, 2);
+        tone(420, 0.04, 'square', 0.22, 0, 0.7);
+        break;
+      case 'rl_mag_in':
+        band(0.035, 0.8, 2400, 2);
+        tone(250, 0.06, 'square', 0.32, 0, 0.6);
+        band(0.03, 0.6, 3300, 3, 0.04);
+        break;
+      case 'rl_rack':
+        band(0.05, 0.7, 2000, 2);
+        band(0.05, 0.85, 2900, 2.5, 0.085);
+        tone(180, 0.05, 'square', 0.3, 0.085, 0.7);
+        break;
+      case 'rl_bolt_back':
+        band(0.07, 0.6, 1500, 1.5);
+        tone(300, 0.07, 'sawtooth', 0.18, 0, 0.6);
+        break;
+      case 'rl_bolt_fwd':
+        band(0.05, 0.8, 2600, 2.5);
+        tone(210, 0.05, 'square', 0.35, 0, 0.7);
+        break;
+      case 'rl_cyl_open':
+        band(0.04, 0.55, 3000, 3);
+        tone(900, 0.07, 'triangle', 0.22, 0, 1.4);
+        break;
+      case 'rl_cyl_close':
+        band(0.05, 0.75, 2200, 2.5);
+        tone(1300, 0.04, 'square', 0.25);
+        band(0.03, 0.5, 3800, 3, 0.03);
+        break;
+      case 'rl_shell_in':
+        band(0.03, 0.6, 3600, 3);
+        tone(1500, 0.03, 'triangle', 0.2);
+        break;
+      case 'rl_break_open':
+        band(0.08, 0.6, 1200, 1.5);
+        tone(160, 0.1, 'square', 0.28, 0, 0.6);
+        break;
+      case 'rl_break_close':
+        band(0.06, 0.9, 1800, 2);
+        tone(120, 0.11, 'sine', 0.8, 0, 0.6);
+        break;
+      // Bullet impacts on the world (played in 3D).
+      case 'imp_wood':
+        band(0.06, 0.7, 900, 1.2);
+        tone(240, 0.05, 'triangle', 0.3, 0, 0.7);
+        break;
+      case 'imp_stone':
+        band(0.05, 0.7, 2800, 1.5);
+        tone(1700, 0.03, 'square', 0.12);
+        break;
+      case 'imp_metal':
+        tone(2310, 0.14, 'sine', 0.4);
+        tone(3460, 0.1, 'sine', 0.25);
+        band(0.02, 0.4, 5200, 2);
+        break;
+      case 'imp_ground':
+        noise(0.08, 0.6, 0, 900, 60);
+        break;
+      case 'imp_water':
+        noise(0.12, 0.45, 0, 2600, 400);
+        tone(560, 0.07, 'sine', 0.22, 0, 1.8);
+        break;
       case 'hit':
         tone(1500, 0.035, 'square', 0.3);
         break;

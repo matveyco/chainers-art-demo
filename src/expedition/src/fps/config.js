@@ -10,6 +10,23 @@ var VIEW = {
   hip: [0.17, -0.165, -0.5],
   adsBack: 0.3,
   sens: 22e-4,
+  // First-person gun: springs are [angular frequency rad/s, damping ratio], integrated analytically.
+  gun: {
+    kickSpring: [26, 0.62],
+    partSpring: [55, 0.8],
+    swaySpring: [14, 0.75],
+    sway: [0.0006, 2.2],
+    sprint: [-0.1, -0.09, 38, -14, 16],
+    sprintBlend: 10,
+    sprintOut: 0.35,
+    // Seconds after a shot during which the player may not start sprinting again.
+    sprintBlock: 0.35,
+    flashFrames: 2,
+    flashTime: 0.045,
+    clickBuffer: 0.2,
+    hitPad: 0.05,
+    tracerSpeed: 720,
+  },
 };
 var PLAYER = {
   hp: 100,
@@ -90,6 +107,64 @@ var PLAYER = {
   interact: 2.8,
   pickup: 2.2,
 };
+// Expands key shots of a spray into one [up, right] step (degrees) per shot index, linear between the keys.
+// A key is [shotIndex, up, right]; the list is what the gun adds to the aim after that shot. Learnable on purpose:
+// the same gun always climbs the same way, only a few hundredths of a degree of jitter are added at fire time.
+function recoilPattern(keys) {
+  const steps = [];
+  for (let k = 0; k < keys.length - 1; k++) {
+    const [i0, up0, right0] = keys[k],
+      [i1, up1, right1] = keys[k + 1];
+    for (let i = i0; i < i1; i++) {
+      const t = (i - i0) / (i1 - i0);
+      steps.push([+(up0 + (up1 - up0) * t).toFixed(3), +(right0 + (right1 - right0) * t).toFixed(3)]);
+    }
+  }
+  const last = keys[keys.length - 1];
+  steps.push([last[1], last[2]]);
+  return steps;
+}
+/*
+  WEAPONS — how the seven guns are tuned (gun-feel pass, Counter-Strike as the bar)
+
+  Model (arsenal.js reads every field below):
+  - Timing: `rpm` is exact at any frame rate (the cooldown carries its remainder, several shots may leave in one long
+    frame). Each gun keeps its own cooldown. `handling` = [draw s, holster s]: light guns come up fast, heavy ones slow.
+  - Recoil: `recoil.pattern` is added to the aim after each shot (the view and the bullets move together; the player
+    pulls the mouse down against it). The shot index resets after `recoil.reset` s without firing; the aim drifts back
+    after `recoil.delay` s at `recoil.rate` = [exponential 1/s, linear deg/s]. `recoil.ads` scales it while aimed.
+    Separately `punch` = [pitch, yaw, roll] degrees of view-only punch and `fov` degrees of FOV punch per shot (instant,
+    returns by itself), `shake` = camera trauma, `kick` = [back m, up deg, roll deg] of view-model kick.
+  - Spread: `spread` = [still, walking, airborne] cone half-angle in degrees. Walking scales with real ground speed
+    (0 at rest, 1 at walk speed 5.4 m/s, more when sprinting or sliding); airborne is added on top. `adsSpread` and a
+    0.8 crouch factor multiply the sum. `bloom` = [deg per shot, max deg, recovery delay s, recovery deg/s]: spraying
+    piles it up, tapping slower than delay + add/rate costs nothing. Shots are centre-weighted (radius = cone × random,
+    as Counter-Strike does), so the crosshair gap shows the true edge and most rounds land well inside it.
+  - Damage: `dmg` per bullet/pellet/bolt, `falloff` = [start m, end m, floor], `head` multiplies the head zone, `weak`
+    multiplies the 2.4 weak-spot factor (HIT_ZONES), `knock` is the shove per trigger pull (all pellets together).
+
+  Targets at level 1 / threat 1 (wolf 70 hp, boar 170 hp with a ×2.4 rump, bear 520 hp elite); TTK counts the
+  intervals between the shots needed, reloads included when the magazine runs out. Checked by tools/tests/ttk.mjs.
+  - Peacemaker (sidearm, 38 / ×2.0 head, 200 rpm): wolf 2 body or 1 head (0.30 s / instant); boar 5 body or 3 head
+    (1.2 s / 0.6 s); bear 14 body ≈ 6.9 s with two reloads, 7 head ≈ 3.3 s. A precise tapper: 0.12° first shot
+    standing still, the cone opens fast when it is spammed, so the reward is for paced head shots.
+  - Nailer (13 / ×1.8, 750 rpm, 40): wolf 6 (0.40 s), boar 14 (1.0 s), bear 40 = one magazine (3.1 s). The pattern
+    climbs ~5° in the first 10 nails, then swings right, left, right: learn it or burst-fire (3–5 nails, 0.25 s gap
+    resets bloom and pattern).
+  - Boomstick (10 × 17, 170 rpm, 2 shells; counted with 8 of 10 pellets landing): wolf 1 shell within 8 m; boar
+    2 shells (0.35 s), 1 if every pellet lands point blank; bear 4 shells ≈ 2.8 s with one reload. Pellets fly
+    in a fixed ring pattern (centre, inner ring, outer ring) turned at random, so damage at a given range is
+    consistent; one marker, one number, one shove per shell.
+  - Longshot (130 / ×2.6, 52 rpm, bolt): wolf 1; boar 2 body, 1 head or rump; bear 4 body / 2 head (≈ 3.5 s).
+    Hip-fired it is a shotgun of one (1.2° still, +5° walking); scoped and still it is 0.05°.
+  - Shard Caster (30 + 14 blast, 330 rpm): wolf 2 bolts (0.18 s), boar 4 (0.55 s), bear 12 (2.0 s). Bolts start at
+    the eye when the muzzle is behind cover, and live for range / speed.
+  - Thumper (150 + 150 blast, lob): wolf 1, boar 1 direct, bear 2 direct (1.8 s: the reload is the cycle). The jar
+    is aimed ballistically, so it lands on the crosshair at any range it can reach.
+  - Arc Coil (95/s beam, chains ×0.6): wolf 0.75 s, boar 1.8 s, bear 5.5 s alone, but every tick also chains to three
+    more beasts; it pays for crowds, not for a single big target.
+  Upgrades add 14 % damage per level (WEAPON_UPGRADE); threat scales beast health up to ×2.4.
+*/
 var WEAPONS = {
   revolver: {
     name: 'Peacemaker',
@@ -97,39 +172,60 @@ var WEAPONS = {
     model: 'gun_revolver',
     slot: 'side',
     kind: 'bullet',
-    dmg: 36,
-    head: 2.2,
-    rpm: 230,
+    dmg: 38,
+    head: 2,
+    rpm: 200,
     auto: false,
     mag: 6,
     reserve: 1 / 0,
-    reload: 1.45,
-    spread: [0.25, 3.2],
-    bloom: 1.5,
-    recoil: [2.6, 0.8],
+    reload: 1.5,
+    handling: [0.24, 0.12],
+    spread: [0.12, 2.4, 6],
+    adsSpread: 0.45,
+    bloom: [1.1, 4.5, 0.12, 6],
+    recoil: {
+      pattern: recoilPattern([
+        [0, 2.4, 0.15],
+        [1, 2.6, -0.3],
+        [2, 2.8, 0.4],
+        [3, 2.9, -0.45],
+        [4, 3, 0.5],
+        [5, 3, -0.5],
+      ]),
+      reset: 0.42,
+      delay: 0.06,
+      rate: [9, 2.5],
+      ads: 0.8,
+      jitter: 0.06,
+    },
+    punch: [1.6, 0.5, 1.4],
+    fov: 1.4,
+    shake: 0.12,
+    kick: [0.075, 9, 3],
     range: 80,
     falloff: [22, 60, 0.55],
+    knock: 2,
     adsFov: 52,
     adsTime: 0.14,
-    kick: 0.055,
     tracer: '#ffe9a8',
     sfx: 'shot_revolver',
     cost: null,
     tune: {
       a: {
         name: 'Fan the hammer',
-        blurb: 'Hold the trigger: it fires as fast as you can fan it',
+        blurb: 'Hold the trigger to fan all six. The aim climbs and the cone opens: fan it up close',
         set: {
           auto: true,
           rpm: 400,
-          bloom: 2.4,
+          bloom: [2, 6, 0.12, 6],
         },
       },
       b: {
         name: 'Dead eye',
-        blurb: 'Weak spots take triple damage',
+        blurb: 'Heads and weak spots take triple damage',
         set: {
           head: 3,
+          weak: 1.25,
         },
       },
     },
@@ -142,19 +238,43 @@ var WEAPONS = {
     kind: 'bullet',
     dmg: 13,
     head: 1.8,
-    rpm: 780,
+    rpm: 750,
     auto: true,
     mag: 40,
     reserve: 240,
     reload: 1.9,
-    spread: [0.9, 4.2],
-    bloom: 0.42,
-    recoil: [0.72, 0.5],
+    handling: [0.42, 0.18],
+    spread: [0.55, 2.4, 6],
+    adsSpread: 0.6,
+    bloom: [0.16, 3, 0.1, 8],
+    recoil: {
+      pattern: recoilPattern([
+        [0, 0.5, 0],
+        [6, 0.58, 0.05],
+        [10, 0.32, 0.22],
+        [16, 0.12, 0.36],
+        [17, 0.1, -0.42],
+        [24, 0.06, -0.44],
+        [25, 0.05, 0.4],
+        [32, 0.05, 0.4],
+        [33, 0.04, -0.35],
+        [39, 0.04, -0.35],
+      ]),
+      reset: 0.3,
+      delay: 0.1,
+      rate: [7, 2],
+      ads: 0.75,
+      jitter: 0.04,
+    },
+    punch: [0.45, 0.25, 0.5],
+    fov: 0.4,
+    shake: 0.035,
+    kick: [0.028, 2.4, 1.2],
     range: 60,
     falloff: [16, 45, 0.5],
+    knock: 0.8,
     adsFov: 56,
     adsTime: 0.16,
-    kick: 0.022,
     tracer: '#fff3c4',
     sfx: 'shot_nailer',
     cost: {
@@ -183,7 +303,7 @@ var WEAPONS = {
     model: 'gun_shotgun',
     slot: 'main',
     kind: 'bullet',
-    dmg: 14,
+    dmg: 17,
     pellets: 10,
     head: 1.5,
     rpm: 170,
@@ -191,24 +311,39 @@ var WEAPONS = {
     mag: 2,
     reserve: 36,
     reload: 1.75,
-    spread: [5.2, 6.6],
-    bloom: 0.8,
-    recoil: [5.4, 1.4],
+    handling: [0.5, 0.2],
+    spread: [4.2, 1.2, 3],
+    adsSpread: 0.85,
+    bloom: [0.8, 1.6, 0.2, 5],
+    recoil: {
+      pattern: [
+        [4.5, 0.6],
+        [5, -0.8],
+      ],
+      reset: 0.6,
+      delay: 0.08,
+      rate: [6, 3],
+      ads: 0.85,
+      jitter: 0.2,
+    },
+    punch: [3.5, 1, 3],
+    fov: 4,
+    shake: 0.32,
+    kick: [0.15, 14, 5],
     range: 34,
     falloff: [8, 26, 0.3],
+    knock: 7,
     adsFov: 60,
     adsTime: 0.18,
-    kick: 0.11,
     tracer: '#ffd9a0',
     sfx: 'shot_shotgun',
-    knock: 5,
     cost: {
       scrap: 170,
     },
     tune: {
       a: {
         name: 'Both barrels',
-        blurb: 'Right mouse fires both shells at once',
+        blurb: 'Right mouse fires both shells at once. No aiming down the barrels',
         set: {
           both: true,
         },
@@ -219,10 +354,12 @@ var WEAPONS = {
         set: {
           pellets: 1,
           dmg: 150,
-          spread: [0.5, 2.2],
+          spread: [0.35, 2.4, 6],
+          adsSpread: 0.4,
           range: 70,
           falloff: [30, 70, 0.6],
           pierce: 2,
+          knock: 6,
         },
       },
     },
@@ -241,16 +378,35 @@ var WEAPONS = {
     mag: 5,
     reserve: 40,
     reload: 2.3,
+    handling: [0.62, 0.22],
     pierce: 2,
-    spread: [0.05, 5.5],
-    bloom: 2.5,
-    recoil: [4.2, 0.9],
+    spread: [1.2, 5, 10],
+    adsSpread: 0.04,
+    bloom: [2.5, 5, 0.2, 10],
+    recoil: {
+      pattern: [
+        [5, 0.4],
+        [5.2, -0.5],
+        [5.2, 0.5],
+        [5.2, -0.5],
+        [5.2, 0.5],
+      ],
+      reset: 0.8,
+      delay: 0.1,
+      rate: [5, 3],
+      ads: 0.7,
+      jitter: 0.15,
+    },
+    punch: [3, 0.6, 2],
+    fov: 2.5,
+    shake: 0.24,
+    kick: [0.13, 10, 3],
     range: 220,
     falloff: [120, 220, 0.8],
+    knock: 4,
     adsFov: 20,
     adsTime: 0.22,
     scope: true,
-    kick: 0.09,
     tracer: '#fffbe8',
     sfx: 'shot_rifle',
     cost: {
@@ -288,15 +444,33 @@ var WEAPONS = {
     mag: 24,
     reserve: 144,
     reload: 2,
-    spread: [0.5, 2.6],
-    bloom: 0.5,
-    recoil: [1.1, 0.5],
+    handling: [0.5, 0.2],
+    spread: [0.45, 1.6, 4],
+    adsSpread: 0.6,
+    bloom: [0.25, 2.5, 0.12, 6],
+    recoil: {
+      pattern: recoilPattern([
+        [0, 0.7, 0.1],
+        [6, 0.6, 0.15],
+        [12, 0.25, -0.35],
+        [18, 0.2, 0.35],
+        [23, 0.2, -0.3],
+      ]),
+      reset: 0.4,
+      delay: 0.14,
+      rate: [6, 2],
+      ads: 0.8,
+      jitter: 0.05,
+    },
+    punch: [0.6, 0.3, 0.6],
+    fov: 0.5,
+    shake: 0.05,
+    kick: [0.04, 3, 1.5],
     speed: 70,
     blast: [1.6, 14],
     range: 90,
     adsFov: 54,
     adsTime: 0.16,
-    kick: 0.035,
     tracer: '#3fe0d0',
     sfx: 'shot_caster',
     cost: {
@@ -306,7 +480,7 @@ var WEAPONS = {
     tune: {
       a: {
         name: 'Overcharge',
-        blurb: 'Hold to charge one huge bolt',
+        blurb: 'Hold to charge one huge bolt; it leaves when you let go',
         set: {
           charge: true,
         },
@@ -333,16 +507,28 @@ var WEAPONS = {
     mag: 1,
     reserve: 14,
     reload: 1.55,
-    spread: [0.6, 2.4],
-    bloom: 1,
-    recoil: [6, 1.2],
+    handling: [0.66, 0.24],
+    spread: [0.5, 1.2, 3],
+    adsSpread: 0.5,
+    bloom: [0, 0, 0, 1],
+    recoil: {
+      pattern: [[6, 0.8]],
+      reset: 0.8,
+      delay: 0.1,
+      rate: [5, 3],
+      ads: 0.85,
+      jitter: 0.3,
+    },
+    punch: [3.5, 1, 3],
+    fov: 5,
+    shake: 0.36,
+    kick: [0.17, 12, 4],
     speed: 30,
     gravity: 15,
     blast: [5.5, 150],
     range: 80,
     adsFov: 62,
     adsTime: 0.18,
-    kick: 0.13,
     tracer: '#b06bff',
     sfx: 'shot_launcher',
     cost: {
@@ -359,7 +545,7 @@ var WEAPONS = {
       },
       b: {
         name: 'Tar jar',
-        blurb: 'Leaves a pool that slows and burns',
+        blurb: 'The blast sets beasts burning and slows them',
         set: {
           pool: 6,
         },
@@ -379,17 +565,33 @@ var WEAPONS = {
     mag: 100,
     reserve: 1 / 0,
     reload: 0,
+    handling: [0.55, 0.2],
     drain: 20,
     regen: 26,
     regenDelay: 0.9,
-    spread: [0, 0],
-    bloom: 0,
-    recoil: [0.12, 0.2],
+    spread: [0, 0, 0],
+    adsSpread: 1,
+    bloom: [0, 0, 0, 1],
+    recoil: {
+      pattern: recoilPattern([
+        [0, 0.06, 0.03],
+        [10, 0.04, -0.05],
+        [20, 0.03, 0.05],
+      ]),
+      reset: 0.4,
+      delay: 0.12,
+      rate: [6, 1],
+      ads: 0.8,
+      jitter: 0.03,
+    },
+    punch: [0.12, 0.15, 0.3],
+    fov: 0,
+    shake: 0.02,
+    kick: [0.008, 0.6, 0.8],
     range: 17,
     chain: [3, 7, 0.6],
     adsFov: 62,
     adsTime: 0.16,
-    kick: 6e-3,
     tracer: '#c98bff',
     sfx: 'shot_arc',
     cost: {
@@ -406,7 +608,7 @@ var WEAPONS = {
       },
       b: {
         name: 'Stun',
-        blurb: 'Shocked beasts freeze for a moment',
+        blurb: 'Beasts in the arc stay frozen while you hold it on them',
         set: {
           stun: 0.5,
         },

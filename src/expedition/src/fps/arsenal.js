@@ -1,6 +1,8 @@
 import { pc, ent, walkTree } from '../world/engine.js';
 import { clamp, lerp, easeOutBack } from '../core/util.js';
 import { WEAPONS, WEAPON_UPGRADE, VIEW, PLAYER } from './config.js';
+
+// Live stats of one gun: the table entry, its tuning from level 3, upgrade level and the player's perks.
 function weaponStats(id, level = 1, tune = null, playerStats = null) {
   const base = WEAPONS[id],
     stats = {
@@ -22,26 +24,88 @@ function weaponStats(id, level = 1, tune = null, playerStats = null) {
   stats.rpm = stats.rpm * (playerStats ? playerStats.rate : 1);
   stats.reload = stats.reload * (stats.reloadK || 1) * (playerStats ? playerStats.reload : 1);
   stats.reserve = base.reserve === 1 / 0 ? 1 / 0 : Math.round(base.reserve * (playerStats ? playerStats.ammo : 1));
+  stats.weak = stats.weak || 1;
+  stats.handling = stats.handling || [0.3, 0.15];
   if (stats.blast) {
     stats.blast = [stats.blast[0], stats.blast[1] * (1 + WEAPON_UPGRADE.dmg * (level - 1)) * (playerStats ? playerStats.dmg : 1)];
   }
   return stats;
 }
-var DEG2RAD4 = Math.PI / 180;
-var tmpVecA = new pc.Vec3();
-var tmpVecRight = new pc.Vec3();
-var tmpVecUp = new pc.Vec3();
-var unusedQuat = new pc.Quat();
-var smoothstep2 = (edge0, edge1, x) => {
+
+var DEG2RAD = Math.PI / 180;
+var GUN = VIEW.gun;
+var RECOIL_STEP = 1 / 240;
+var tmpA = new pc.Vec3();
+var tmpB = new pc.Vec3();
+var tmpRight = new pc.Vec3();
+var tmpUp = new pc.Vec3();
+var tmpEye = new pc.Vec3();
+var tmpAim = new pc.Vec3();
+var tmpMuzzle = new pc.Vec3();
+var tmpDir = new pc.Vec3();
+var smoothstep = (edge0, edge1, x) => {
   const k = clamp((x - edge0) / (edge1 - edge0), 0, 1);
   return k * k * (3 - 2 * k);
 };
+// 0 → 1 → 0 over [a, b] … [c, d], smooth at both ends.
+var bump = (k, a, b, c, d) => (k < a || k > d ? 0 : k < b ? smoothstep(a, b, k) : k <= c ? 1 : 1 - smoothstep(c, d, k));
+
+// A damped spring towards 0, stepped in closed form so the motion is the same at any frame rate and never
+// explodes on a long frame. omega in rad/s, zeta the damping ratio (< 1 overshoots a little).
+function springStep(s, omega, zeta, dt) {
+  const x = s.x,
+    v = s.v;
+  if (Math.abs(x) < 1e-6 && Math.abs(v) < 1e-5) {
+    s.x = 0;
+    s.v = 0;
+    return;
+  }
+  if (zeta >= 0.999) {
+    const e = Math.exp(-omega * dt),
+      c = v + omega * x;
+    s.x = (x + c * dt) * e;
+    s.v = (v - omega * c * dt) * e;
+    return;
+  }
+  const wd = omega * Math.sqrt(1 - zeta * zeta),
+    e = Math.exp(-zeta * omega * dt),
+    cos = Math.cos(wd * dt),
+    sin = Math.sin(wd * dt),
+    b = (v + zeta * omega * x) / wd;
+  s.x = e * (x * cos + b * sin);
+  // derivative of e·(x cos + b sin): e·(−x·wd·sin + b·wd·cos) − zeta·omega·x(t)
+  s.v = e * (-x * wd * sin + b * wd * cos) - zeta * omega * s.x;
+}
+var spring = () => ({ x: 0, v: 0 });
+// Frame-rate independent "move a fraction towards": the share left after dt is exp(−rate·dt).
+var approach = (from, to, rate, dt) => to + (from - to) * Math.exp(-rate * dt);
+
+// Step `i` of a recoil pattern; past its end the last stretch repeats, so long magazines keep swaying.
+function patternStep(pattern, i) {
+  if (i < pattern.length) return pattern[i];
+  const tail = Math.min(pattern.length, 16);
+  return pattern[pattern.length - tail + ((i - pattern.length) % tail)];
+}
+
+// Pellet layout of a shotgun shell as [radius share of the cone, angle]: one in the middle, an inner ring and an
+// outer ring. The whole layout is turned at random per shell and each pellet jitters a little, so a shell always
+// throws the same density at the same range.
+function pelletSlot(i, count) {
+  if (count <= 1) return null;
+  const inner = Math.max(1, Math.round((count - 1) * 0.42));
+  if (i === 0) return [0.12, 0];
+  if (i <= inner) return [0.5, ((i - 1) / inner) * Math.PI * 2];
+  const outer = count - 1 - inner;
+  return [0.93, ((i - 1 - inner) / outer) * Math.PI * 2 + Math.PI / outer];
+}
+
+// How far each named gun part moves (metres back or down, degrees for break and spin).
 var VIEW_PART_TRAVEL = {
   default: {
     slide: 0.035,
-    pump: 0.07,
+    pump: 0.075,
     mag: 0.17,
-    break: 35,
+    break: 38,
     spin: 60,
   },
   revolver: {
@@ -49,16 +113,16 @@ var VIEW_PART_TRAVEL = {
     spin: 60,
   },
   nailer: {
-    slide: 0.035,
+    slide: 0.04,
     mag: 0.16,
     spin: 45,
   },
   shotgun: {
     slide: 0.015,
-    break: 35,
+    break: 40,
   },
   rifle: {
-    pump: 0.07,
+    pump: 0.085,
     mag: 0.14,
   },
   caster: {
@@ -66,7 +130,7 @@ var VIEW_PART_TRAVEL = {
     spin: 60,
   },
   launcher: {
-    break: 35,
+    break: 38,
   },
   arc: {
     slide: 0.03,
@@ -77,6 +141,67 @@ var partTravel = (weaponId, part) =>
   VIEW_PART_TRAVEL[weaponId] && VIEW_PART_TRAVEL[weaponId][part] !== void 0
     ? VIEW_PART_TRAVEL[weaponId][part]
     : VIEW_PART_TRAVEL.default[part];
+
+// Reload choreography as key frames (share of the reload time). `seat` is the frame the rounds are visibly in
+// the gun: that is when the ammo counter fills. Sounds are played on the key frames by Game (`rl_<sound>`).
+var RELOAD_KEYS = {
+  mag: [
+    { at: 0.16, sound: 'mag_out' },
+    { at: 0.6, sound: 'mag_in', seat: true },
+    { at: 0.8, sound: 'rack', rack: true },
+  ],
+  cylinder: [
+    { at: 0.1, sound: 'cyl_open' },
+    { at: 0.2, eject: true },
+    { at: 0.36, sound: 'shell_in' },
+    { at: 0.46, sound: 'shell_in' },
+    { at: 0.56, sound: 'shell_in' },
+    { at: 0.74, sound: 'cyl_close', seat: true },
+  ],
+  break: [
+    { at: 0.1, sound: 'break_open' },
+    { at: 0.22, eject: true },
+    { at: 0.46, sound: 'shell_in' },
+    { at: 0.6, sound: 'shell_in', seat: true },
+    { at: 0.8, sound: 'break_close' },
+  ],
+  jar: [
+    { at: 0.1, sound: 'break_open' },
+    { at: 0.24, eject: true },
+    { at: 0.56, sound: 'shell_in', seat: true },
+    { at: 0.8, sound: 'break_close' },
+  ],
+};
+var reloadStyle = (view, id) =>
+  view.parts.break ? (id === 'launcher' ? 'jar' : 'break') : view.parts.mag ? 'mag' : id === 'revolver' ? 'cylinder' : 'mag';
+
+// Casings: [half size x, y, z] in metres and colour.
+var CASINGS = {
+  brass: { size: [0.007, 0.007, 0.018], color: '#d8a83a', fx: ['#d8a83a', '#c4922a', '#e6c05a'] },
+  shell: { size: [0.012, 0.012, 0.032], color: '#c8321c', fx: ['#c8321c', '#a02818'] },
+  jar: { size: [0.03, 0.03, 0.05], color: '#6c7b25', fx: ['#6c7b25', '#4f5a1c'] },
+};
+
+// Until player.js grows the aim-offset API (aimOffsetP/Y, viewPunch, fovPunch), map it onto the old fields.
+// With the new player this does nothing.
+function legacyPlayer(player) {
+  if (player._gunLegacy !== void 0) return player._gunLegacy;
+  const legacy = typeof player.viewPunch !== 'function';
+  player._gunLegacy = legacy;
+  if (player.aimOffsetP === void 0) player.aimOffsetP = 0;
+  if (player.aimOffsetY === void 0) player.aimOffsetY = 0;
+  if (legacy) {
+    player.viewPunch = (pitch, yaw, roll) => {
+      player.punchP = (player.punchP || 0) + pitch;
+      player.punchR = (player.punchR || 0) + roll;
+    };
+    player.fovPunch = (deg) => {
+      player.fovKick = Math.max(player.fovKick || 0, deg);
+    };
+  }
+  return legacy;
+}
+
 class ViewModel {
   constructor(engine, weaponId, colors) {
     this.id = weaponId;
@@ -90,7 +215,7 @@ class ViewModel {
         color: '#4a4c50',
       }));
     gun.setLocalEulerAngles(0, 180, 0);
-    if (!hasModel) {
+    if (!hasModel && gun.children[0]) {
       gun.children[0].setLocalPosition(0, 0.03, 0.22);
     }
     holder.addChild(gun);
@@ -98,7 +223,7 @@ class ViewModel {
     this.rest = {};
     walkTree(gun, (node) => {
       const nodeName = node.name || '';
-      if (['slide', 'spin', 'mag', 'break', 'pump', 'muzzle', 'eject', 'sight', 'grip_l', 'arm_l', 'arm_r'].includes(nodeName)) {
+      if (['slide', 'spin', 'mag', 'break', 'pump', 'muzzle', 'eject', 'sight', 'arm_l'].includes(nodeName)) {
         this.parts[nodeName] = node;
         this.rest[nodeName] = {
           p: node.getLocalPosition().clone(),
@@ -112,7 +237,7 @@ class ViewModel {
         for (const meshInstance of node.render.meshInstances) {
           const matName = (meshInstance.material && meshInstance.material.name) || '';
           if (!matName.startsWith('tint_')) continue;
-          const _ = meshInstance.material.clone(),
+          const tinted = meshInstance.material.clone(),
             color = matName.startsWith('tint_sleeve')
               ? colors.sleeve
               : matName.startsWith('tint_cuff')
@@ -120,10 +245,10 @@ class ViewModel {
                 : matName.startsWith('tint_skin_dark')
                   ? colors.skinDark
                   : colors.skin;
-          _.diffuse = new pc.Color().fromString(color);
-          _.gloss = 0.1;
-          _.update();
-          meshInstance.material = _;
+          tinted.diffuse = new pc.Color().fromString(color);
+          tinted.gloss = 0.1;
+          tinted.update();
+          meshInstance.material = tinted;
         }
       }
     });
@@ -138,64 +263,178 @@ class ViewModel {
     const sightPos = this.parts.sight ? this.parts.sight.getLocalPosition() : new pc.Vec3(0, 0.12, 0);
     this.adsPos = new pc.Vec3(sightPos.x, -sightPos.y, -VIEW.adsBack + sightPos.z);
     this.muzzleLocal = this.parts.muzzle ? null : new pc.Vec3(0, 0.05, 0.5);
-    const flash = (this.flash = ent('flash')),
-      flashMat = new pc.StandardMaterial();
-    flashMat.useLighting = false;
-    flashMat.useFog = false;
-    flashMat.diffuse = new pc.Color(0, 0, 0);
-    flashMat.emissive = new pc.Color().fromString(def.kind === 'bullet' ? '#ffd27a' : def.tracer);
-    flashMat.emissiveIntensity = 2.4;
-    flashMat.blendType = pc.BLEND_ADDITIVE;
-    flashMat.depthWrite = false;
-    flashMat.cull = pc.CULLFACE_NONE;
-    flashMat.update();
+    this._buildFlash(def);
+    engine.toViewLayer(holder);
+    holder.enabled = false;
+    // Per-gun moving parts. Springs are stepped by Arsenal._animate.
+    this.slide = spring();
+    this.spinA = 0;
+    this.spinTo = 0;
+    this.boltT = 1;
+    this.flashT = 0;
+    this.flashN = 0;
+    this.heat = 0;
+    this.boltCase = false;
+  }
+  // The muzzle flash lives on the view-model layer so the gun cannot hide it: a white-hot core, a three-petal star
+  // of flame and a forward tongue, all additive. Scaled, turned and stretched at random on every shot.
+  _buildFlash(def) {
+    const energy = def.kind !== 'bullet',
+      mat = (hex, intensity, opacity = 0) => {
+        const m = new pc.StandardMaterial();
+        m.useLighting = false;
+        m.useFog = false;
+        m.diffuse = new pc.Color(0, 0, 0);
+        m.emissive = new pc.Color().fromString(hex);
+        m.emissiveIntensity = intensity;
+        // The flame is blended over the scene (additive orange on a blue sky turns pink); the core adds light.
+        if (opacity > 0) {
+          m.blendType = pc.BLEND_NORMAL;
+          m.opacity = opacity;
+        } else {
+          m.blendType = pc.BLEND_ADDITIVE;
+        }
+        m.depthWrite = false;
+        m.cull = pc.CULLFACE_NONE;
+        m.update();
+        return m;
+      },
+      // Moderate intensities: additive emissive above ~2 clips to white under the post stack and reads pale.
+      hot = mat(energy ? '#e8fffb' : '#ffe08a', 2.2),
+      flame = mat(energy ? def.tracer : '#ff8418', energy ? 1.7 : 1.35, energy ? 0 : 0.9),
+      flash = (this.flash = ent('flash')),
+      piece = (material, sx, sy, sz, x, y, z, roll = 0) => {
+        const node = ent('flash_p');
+        node.addComponent('render', {
+          type: 'box',
+          material: material,
+          castShadows: false,
+          receiveShadows: false,
+        });
+        node.setLocalScale(sx, sy, sz);
+        node.setLocalEulerAngles(0, 0, roll);
+        node.setLocalPosition(x, y, z);
+        flash.addChild(node);
+        return node;
+      };
+    this.flashTongue = ent('flash_tongue');
+    flash.addChild(this.flashTongue);
+    piece(hot, 0.04, 0.04, 0.03, 0, 0, 0.012);
     for (let i = 0; i < 3; i++) {
-      const flashPart = ent('flash_p');
-      flashPart.addComponent('render', {
-        type: 'box',
-        material: flashMat,
-        castShadows: false,
-        receiveShadows: false,
-      });
-      if (i < 2) {
-        flashPart.setLocalScale(0.085, 0.085, 8e-3);
-        flashPart.setLocalEulerAngles(0, 0, i * 45);
-        flashPart.setLocalPosition(0, 0, 0.02 + i * 0.012);
-      } else {
-        flashPart.setLocalScale(0.028, 0.028, 0.15);
-        flashPart.setLocalPosition(0, 0, 0.085);
-      }
-      flash.addChild(flashPart);
+      piece(flame, 0.2, 0.05, 0.01, 0, 0, 0.026, i * 60 + 30);
     }
-    (this.parts.muzzle || gun).addChild(flash);
+    for (let i = 0; i < 4; i++) {
+      // short side prongs, splayed forward
+      const prong = piece(flame, 0.016, 0.016, 0.08, Math.cos(i * 1.571 + 0.785) * 0.035, Math.sin(i * 1.571 + 0.785) * 0.035, 0.05);
+      prong.setLocalEulerAngles(Math.sin(i * 1.571 + 0.785) * -28, Math.cos(i * 1.571 + 0.785) * 28, 0);
+    }
+    const tongue = piece(flame, 0.04, 0.04, 0.26, 0, 0, 0.15),
+      core = piece(hot, 0.02, 0.02, 0.15, 0, 0, 0.08);
+    flash.removeChild(tongue);
+    flash.removeChild(core);
+    this.flashTongue.addChild(tongue);
+    this.flashTongue.addChild(core);
+    (this.parts.muzzle || this.gun).addChild(flash);
     if (!this.parts.muzzle) {
       flash.setLocalPosition(this.muzzleLocal);
     }
     flash.enabled = false;
-    engine.toViewLayer(holder);
-    holder.enabled = false;
-    this.kick = 0;
-    this.kickV = 0;
-    this.climb = 0;
-    this.climbV = 0;
-    this.twist = 0;
-    this.twistV = 0;
-    this.slideT = 0;
-    this.spinA = 0;
-    this.spinTo = 0;
-    this.pumpT = 0;
-    this.flashT = 0;
-    this.heat = 0;
   }
   muzzle(out) {
     return this.parts.muzzle
       ? out.copy(this.parts.muzzle.getPosition())
       : this.gun.getWorldTransform().transformPoint(this.muzzleLocal, out);
   }
+  // Where casings leave: the ejection port, or for the revolver the cylinder (it has no port).
   eject(out) {
-    return this.parts.eject ? out.copy(this.parts.eject.getPosition()) : this.muzzle(out);
+    if (this.parts.eject) return out.copy(this.parts.eject.getPosition());
+    if (this.parts.spin) return out.copy(this.parts.spin.getPosition());
+    return this.muzzle(out);
   }
 }
+
+// Spent casings: drawn on the view-model layer for their first fraction of a second (so the gun never hides them),
+// then handed to the world particle system to fall, bounce and tinkle.
+class CasingPool {
+  constructor(engine, fx) {
+    this.engine = engine;
+    this.fx = fx;
+    this.list = [];
+    this.mats = {};
+  }
+  _take(kind) {
+    let c = this.list.find((item) => !item.on && item.kind === kind);
+    if (!c) {
+      if (this.list.length > 18) {
+        c = this.list.find((item) => item.kind === kind) || null;
+      }
+      if (!c) {
+        const look = CASINGS[kind],
+          e = ent('casing');
+        e.addComponent('render', {
+          type: 'box',
+          material: this.engine.flatMaterial(look.color),
+          castShadows: false,
+          receiveShadows: false,
+        });
+        e.setLocalScale(look.size[0] * 2, look.size[1] * 2, look.size[2] * 2);
+        this.engine.toViewLayer(e);
+        this.engine.app && this.engine.app.root.addChild(e);
+        c = { e, kind, on: false, p: new pc.Vec3(), v: new pc.Vec3(), r: new pc.Vec3(), w: new pc.Vec3(), t: 0 };
+        this.list.push(c);
+      }
+    }
+    return c;
+  }
+  // pos: world position; vel: world velocity
+  eject(kind, pos, vel) {
+    const c = this._take(kind);
+    c.on = true;
+    c.t = 0;
+    c.p.copy(pos);
+    c.v.copy(vel);
+    c.r.set(Math.random() * 360, Math.random() * 360, Math.random() * 360);
+    c.w.set((Math.random() - 0.5) * 1800, (Math.random() - 0.5) * 900, (Math.random() - 0.5) * 1400);
+    c.e.enabled = true;
+    c.e.setPosition(c.p);
+  }
+  update(dt) {
+    for (const c of this.list) {
+      if (!c.on) continue;
+      c.t += dt;
+      c.v.y -= 17 * dt;
+      c.p.x += c.v.x * dt;
+      c.p.y += c.v.y * dt;
+      c.p.z += c.v.z * dt;
+      c.r.x += c.w.x * dt;
+      c.r.y += c.w.y * dt;
+      c.r.z += c.w.z * dt;
+      if (c.t > 0.32) {
+        c.on = false;
+        c.e.enabled = false;
+        const look = CASINGS[c.kind];
+        this.fx.burst('shell', c.p.x, c.p.y, c.p.z, 1, (look.size[2] * 2) / 0.04, {
+          colors: look.fx,
+          dir: [c.v.x, c.v.y, c.v.z],
+          angle: 0,
+          speed: 0.001,
+          flat: true,
+          vel: [c.v.x, c.v.y, c.v.z],
+        });
+        continue;
+      }
+      c.e.setPosition(c.p);
+      c.e.setEulerAngles(c.r.x, c.r.y, c.r.z);
+    }
+  }
+  clear() {
+    for (const c of this.list) {
+      c.on = false;
+      c.e.enabled = false;
+    }
+  }
+}
+
 class Arsenal {
   constructor(engine, input, player, level, fx, shots, mobs) {
     this.engine = engine;
@@ -215,24 +454,31 @@ class Arsenal {
     this.next = -1;
     this.state = 'ready';
     this.t = 0;
-    this.cd = 0;
+    this.reloadT = 1;
+    // Per-gun fire clock: seconds until that gun may fire again. It carries the remainder between shots.
+    this.cds = {};
     this.bloom = 0;
     this.ads = 0;
+    // Click buffers (seconds left): a press is never lost while the gun is busy for a moment.
     this.want = 0;
+    this.wantAlt = 0;
     this.charge = 0;
     this.beamAcc = 0;
     this.beamOn = false;
+    this.sinceBeam = {};
     this.idle = 0;
     this.nades = 0;
     this.medkits = 0;
     this.free = false;
-    this.sway = {
-      x: 0,
-      y: 0,
-      vx: 0,
-      vy: 0,
-      bob: 0,
-    };
+    // Recoil the player has to fight: degrees up and right, the index into the gun's pattern, time since a shot.
+    this.rec = { p: 0, y: 0, i: 0, t: 9, acc: 0 };
+    this.sinceShot = 9;
+    this.emptyHeld = 0;
+    this.dryT = 0;
+    this.spent = {};
+    // View-model motion: kick (metres back, degrees up/roll/yaw) and mouse sway (degrees).
+    this.kick = { z: spring(), p: spring(), r: spring(), y: spring() };
+    this.sway = { x: spring(), y: spring() };
     this.cb = {
       shot: null,
       hit: null,
@@ -245,6 +491,10 @@ class Arsenal {
       heal: null,
       sfx: null,
       need: null,
+      key: null,
+      volley: null,
+      impact: null,
+      beam: null,
     };
     this.colors = {
       sleeve: '#c8362f',
@@ -254,6 +504,12 @@ class Arsenal {
     };
     this.frenzy = 0;
     this.frenzyT = 0;
+    this._stats = new Map();
+    this._knock = new Map();
+    this._struck = new Set();
+    this._killed = [];
+    this._run = 0;
+    this.casings = new CasingPool(engine, fx);
   }
   setColors(colors) {
     Object.assign(this.colors, colors);
@@ -270,6 +526,7 @@ class Arsenal {
     this.tunes = {
       ...tunes,
     };
+    this._stats.clear();
     if (!this.viewRoot) {
       this.viewRoot = ent('viewroot');
       this.engine.camera.addChild(this.viewRoot);
@@ -294,15 +551,27 @@ class Arsenal {
         mag: stats.mag,
         reserve: stats.reserve,
       };
+      this.cds[weaponId] = 0;
+      this.spent[weaponId] = 0;
     }
     this.cur = this.slots[1] ? 1 : 0;
     this.last = 0;
     this._show();
     this.state = 'draw';
     this.t = 0;
+    this.want = 0;
+    this.wantAlt = 0;
+    this.bloom = 0;
+    this.casings.clear();
   }
+  // Stats are rebuilt once per frame at most (they depend on perks that change during a run).
   stats(weaponId) {
-    return weaponStats(weaponId, this.levels[weaponId] || 1, this.tunes[weaponId] || null, this.player.stats);
+    let stats = this._stats.get(weaponId);
+    if (!stats) {
+      stats = weaponStats(weaponId, this.levels[weaponId] || 1, this.tunes[weaponId] || null, this.player.stats);
+      this._stats.set(weaponId, stats);
+    }
+    return stats;
   }
   get id() {
     return this.slots[this.cur];
@@ -327,9 +596,12 @@ class Arsenal {
     return changed;
   }
   needsAmmo() {
-    return this.slots.some(
-      (weaponId) => weaponId && this.stats(weaponId).reserve !== 1 / 0 && this.ammo[weaponId].reserve < this.stats(weaponId).reserve,
-    );
+    for (const weaponId of this.slots) {
+      if (!weaponId) continue;
+      const stats = this.stats(weaponId);
+      if (stats.reserve !== 1 / 0 && this.ammo[weaponId].reserve < stats.reserve) return true;
+    }
+    return false;
   }
   _show() {
     for (const [weaponId, view] of Object.entries(this.views)) {
@@ -342,24 +614,35 @@ class Arsenal {
     this.state = 'holster';
     this.t = 0;
     this.want = 0;
-    this.beamOn = false;
+    this.wantAlt = 0;
+    this._setBeam(false);
     this.charge = 0;
   }
   update(dt) {
     const input = this.input,
-      player = this.player,
-      weapon = this.W,
+      player = this.player;
+    this._stats.clear();
+    let weapon = this.W,
       view = this.view;
     if (!weapon || !view) {
       return;
     }
-    const ammo = this.ammo[this.id],
-      canAct = input.live && !player.frozen && !player.dead;
-    this.cd -= dt;
+    const legacy = legacyPlayer(player);
+    if (legacy) this._syncLegacy();
+    const canAct = input.live && !player.frozen && !player.dead;
     this.t += dt;
+    this.idle += dt;
+    this.sinceShot += dt;
+    this.dryT -= dt;
     this.frenzyT -= dt;
     if (this.frenzyT <= 0) {
       this.frenzy = 0;
+    }
+    // Holstered guns: their clocks run down and the arc recharges in the holster too.
+    for (const weaponId of this.slots) {
+      if (!weaponId || weaponId === this.id) continue;
+      this.cds[weaponId] = Math.max(0, (this.cds[weaponId] || 0) - dt);
+      this._beamRegen(weaponId, dt);
     }
     if (canAct) {
       if (input.hit.slot1) {
@@ -376,7 +659,8 @@ class Arsenal {
         this.swapTo(filled[(curIdx + (input.wheel > 0 ? 1 : filled.length - 1)) % filled.length]);
       }
     }
-    if (this.state === 'holster' && this.t > 0.13) {
+    if (this.state === 'holster' && this.t >= weapon.handling[1]) {
+      // The new gun is posed in this same frame (no frame at the camera origin, P22).
       this.last = this.cur;
       this.cur = this.next;
       this._show();
@@ -386,12 +670,14 @@ class Arsenal {
       if (this.cb.swap) {
         this.cb.swap(this.id);
       }
-      return;
+      weapon = this.W;
+      view = this.view;
     }
-    if (this.state === 'draw' && this.t > 0.26) {
+    if (this.state === 'draw' && this.t >= weapon.handling[0]) {
       this.state = 'ready';
     }
-    const doubleBarrel = weapon.both && weapon.id === 'shotgun',
+    const ammo = this.ammo[this.id],
+      doubleBarrel = !!(weapon.both && weapon.id === 'shotgun'),
       wantAds =
         canAct &&
         input.down.aim &&
@@ -407,53 +693,75 @@ class Arsenal {
     if (canAct && this.state === 'ready') {
       if (input.hit.reload && ammo.mag < weapon.mag && ammo.reserve > 0 && weapon.kind !== 'beam') {
         this._reload(weapon);
-      } else {
-        if (input.hit.melee) {
-          this.state = 'melee';
+      } else if (input.hit.melee) {
+        this.state = 'melee';
+        this.t = 0;
+        this.hitDone = false;
+        if (this.cb.melee) {
+          this.cb.melee();
+        }
+      } else if (input.hit.grenade) {
+        if (this.nades > 0 || this.free) {
+          this.state = 'throw';
           this.t = 0;
           this.hitDone = false;
-          if (this.cb.melee) {
-            this.cb.melee();
-          }
-        } else {
-          if (input.hit.grenade) {
-            if (this.nades > 0 || this.free) {
-              this.state = 'throw';
-              this.t = 0;
-              this.hitDone = false;
-            } else {
-              if (this.cb.need) {
-                this.cb.need('grenade');
-              }
-            }
-          } else {
-            if (input.hit.heal) {
-              if (this.medkits > 0 && player.hp < player.stats.hp) {
-                this.state = 'heal';
-                this.t = 0;
-                this.hitDone = false;
-              } else {
-                if (this.cb.need) {
-                  this.cb.need(this.medkits > 0 ? 'full' : 'medkit');
-                }
-              }
-            }
-          }
+        } else if (this.cb.need) {
+          this.cb.need('grenade');
+        }
+      } else if (input.hit.heal) {
+        if (this.medkits > 0 && player.hp < player.stats.hp) {
+          this.state = 'heal';
+          this.t = 0;
+          this.hitDone = false;
+        } else if (this.cb.need) {
+          this.cb.need(this.medkits > 0 ? 'full' : 'medkit');
         }
       }
     }
+    this._states(dt, weapon, ammo, view);
+    // Recovery runs up to the moment the first shot of this frame is due, the shot leaves along that aim, and the
+    // rest of the frame recovers after it (a long frame must not let a held spray drift back before it fires).
+    const wantsNow =
+        canAct &&
+        weapon.kind !== 'beam' &&
+        !weapon.charge &&
+        (input.hit.fire || this.want > 0 || this.wantAlt > 0 || (weapon.auto && input.down.fire)),
+      beforeShot = wantsNow ? clamp(this.cds[weapon.id] || 0, 0, dt) : dt;
+    this._recover(beforeShot, weapon);
+    this._applyAim();
+    this._trigger(dt, weapon, ammo, canAct, doubleBarrel);
+    this._recover(dt - beforeShot, weapon);
+    this._applyAim();
+    // Firing, charging, beaming or reloading holds the sprint off. player.update reads this next frame
+    // (player.blockSprint); until the new player does, only the gun pose lowers.
+    this.blockSprint =
+      canAct &&
+      (this.sinceShot < GUN.sprintBlock ||
+        this.beamOn ||
+        this.charge > 0 ||
+        this.state === 'reload' ||
+        (!!input.down.fire && this.state === 'ready'));
+    player.blockSprint = this.blockSprint;
+    // player.update posed the camera before this frame's shot; re-pose it so the kick shows on the shot frame.
+    if (typeof player.poseCamera === 'function') player.poseCamera();
+    this._animate(dt, weapon, view);
+    this.casings.update(dt);
+  }
+  // Timed states: reload key frames, melee, throw, medkit.
+  _states(dt, weapon, ammo, view) {
+    const player = this.player;
     if (this.state === 'reload') {
-      const progress = this.t / this.reloadT;
-      if (!this.hitDone && progress >= 0.62) {
-        this.hitDone = true;
-        const needed = weapon.mag - ammo.mag,
-          loaded = ammo.reserve === 1 / 0 ? needed : Math.min(needed, ammo.reserve);
-        ammo.mag += loaded;
-        if (ammo.reserve !== 1 / 0) {
-          ammo.reserve -= loaded;
+      const k = clamp(this.t / this.reloadT, 0, 1),
+        prev = this._reloadK;
+      for (const key of RELOAD_KEYS[this._reloadStyle] || RELOAD_KEYS.mag) {
+        if (prev < key.at && k >= key.at) {
+          this._reloadKey(key, weapon, ammo, view);
         }
       }
-      if (progress >= 1) {
+      this._reloadK = k;
+      if (k >= 1) {
+        if (!this.hitDone) this._seat(weapon, ammo);
+        this.spent[weapon.id] = 0;
         this.state = 'ready';
       }
     } else if (this.state === 'melee') {
@@ -489,219 +797,355 @@ class Arsenal {
         this.state = 'ready';
       }
     }
-    this.bloom = Math.max(0, this.bloom - dt * (weapon.kind === 'bullet' && !weapon.auto ? 5 : 7) * (1 + this.ads));
-    const triggered = (canAct && (weapon.auto ? input.down.fire : input.hit.fire)) || (canAct && doubleBarrel && input.hit.aim);
-    if (canAct && !weapon.auto && input.hit.fire) {
-      this.want = 0.14;
+  }
+  _reloadKey(key, weapon, ammo, view) {
+    if (key.sound && this.cb.key) {
+      this.cb.key(key.sound, weapon.id, !!key.seat);
     }
-    this.want -= dt;
-    const shouldFire = triggered || (this.want > 0 && !weapon.auto);
+    if (key.eject) {
+      const spent = this.spent[weapon.id] || 0;
+      if (spent > 0) {
+        this._ejectSpent(view, weapon, spent);
+      }
+      this.spent[weapon.id] = 0;
+    }
+    if (key.seat && !this.hitDone) {
+      this._seat(weapon, ammo);
+    }
+    if (key.rack) {
+      view.slide.x = 1;
+      view.slide.v = 0;
+      if (weapon.id === 'rifle') view.boltT = 0.2;
+    }
+  }
+  // The rounds are in: fill the magazine from the reserve.
+  _seat(weapon, ammo) {
+    this.hitDone = true;
+    const needed = weapon.mag - ammo.mag,
+      loaded = ammo.reserve === 1 / 0 ? needed : Math.min(needed, ammo.reserve);
+    ammo.mag += loaded;
+    if (ammo.reserve !== 1 / 0) {
+      ammo.reserve -= loaded;
+    }
+  }
+  _trigger(dt, weapon, ammo, canAct, doubleBarrel) {
+    const input = this.input,
+      player = this.player,
+      held = canAct && !!input.down.fire;
+    // No shot is ever buffered past death or a pause (P30).
+    if (!canAct) {
+      this.want = 0;
+      this.wantAlt = 0;
+    }
+    if (canAct && input.hit.fire) {
+      this.want = GUN.clickBuffer;
+    }
+    if (canAct && doubleBarrel && input.hit.aim) {
+      this.wantAlt = GUN.clickBuffer;
+    }
     this.beamOn = false;
     if (weapon.kind === 'beam') {
-      this._beam(dt, weapon, ammo, canAct && input.down.fire && this.state === 'ready');
-    } else if (weapon.charge) {
-      this._charged(dt, weapon, ammo, canAct, input);
-    } else if (shouldFire && this.state === 'ready' && this.cd <= 0) {
-      if (ammo.mag > 0 || this.free) {
-        this.want = 0;
-        this._fire(weapon, ammo, doubleBarrel && input.hit.aim && !input.hit.fire ? 2 : 1);
-      } else if (((this.want = 0), input.hit.fire && this.cb.dry && this.cb.dry(), ammo.reserve > 0)) {
-        this._reload(weapon);
-      } else if (input.hit.fire) {
-        const fallbackSlot = [1, 2, 0].find(
-          (slot) =>
-            slot !== this.cur && this.slots[slot] && (this.ammo[this.slots[slot]].mag > 0 || this.ammo[this.slots[slot]].reserve > 0),
-        );
-        if (fallbackSlot !== void 0) {
-          this.swapTo(fallbackSlot);
-          if (this.cb.need) {
-            this.cb.need('ammo');
-          }
-        }
-      }
+      this._beam(dt, weapon, ammo, held && this.state === 'ready');
+      this.want = 0;
+      this.cds[weapon.id] = 0;
+      return;
     }
-    if (player.sprinting && (shouldFire || this.state === 'reload')) {
+    this._setBeam(false);
+    if (weapon.charge) {
+      this._charged(dt, weapon, ammo, canAct, input);
+      this.want = 0;
+      return;
+    }
+    let cd = (this.cds[weapon.id] || 0) - dt,
+      fired = 0,
+      wants = () => (weapon.auto && held) || this.want > 0 || this.wantAlt > 0;
+    if (wants() && player.sprinting) {
+      // Firing ends a sprint; the gun comes up first (sprintOut of the sprint pose).
       player.sprinting = false;
     }
-    if (this.state === 'ready' && ammo.mag <= 0 && ammo.reserve > 0 && weapon.kind !== 'beam' && this.cd <= -0.25 && !this.free) {
+    const raised = this._run < GUN.sprintOut;
+    while (wants() && this.state === 'ready' && raised && cd <= 0 && fired < 8) {
+      if (ammo.mag > 0 || this.free) {
+        const both = this.wantAlt > 0 && doubleBarrel;
+        if (both) {
+          this.wantAlt = 0;
+        } else {
+          this.want = 0;
+        }
+        this._fire(weapon, ammo, both ? 2 : 1);
+        cd += 60 / (weapon.rpm * (1 + this.frenzy * 0.05 * player.stats.frenzy));
+        fired++;
+      } else {
+        // Empty: a dry click on the press, and again every so often while the trigger stays down.
+        if (this.dryT <= 0 && (this.want > 0 || this.wantAlt > 0 || held) && this.cb.dry) {
+          this.cb.dry();
+          this.dryT = 0.32;
+        }
+        this.want = 0;
+        this.wantAlt = 0;
+        if (input.hit.fire && ammo.reserve <= 0) {
+          const fallbackSlot = [1, 2, 0].find(
+            (slot) =>
+              slot !== this.cur && this.slots[slot] && (this.ammo[this.slots[slot]].mag > 0 || this.ammo[this.slots[slot]].reserve > 0),
+          );
+          if (fallbackSlot !== void 0) {
+            this.swapTo(fallbackSlot);
+            if (this.cb.need) {
+              this.cb.need('ammo');
+            }
+          }
+        }
+        break;
+      }
+    }
+    // Idle time is not banked: only a running burst carries its remainder into the next frame.
+    this.cds[weapon.id] = fired ? cd : Math.max(0, cd);
+    this.want -= dt;
+    this.wantAlt -= dt;
+    if (player.sprinting && this.state === 'reload') {
+      player.sprinting = false;
+    }
+    // Empty magazine: reload once the trigger is let go (or after holding it on the dry click for a moment).
+    const empty = this.state === 'ready' && ammo.mag <= 0 && ammo.reserve > 0 && !this.free;
+    this.emptyHeld = empty && held ? this.emptyHeld + dt : 0;
+    if (empty && ((!held && this.sinceShot > 0.22) || this.emptyHeld > 0.45)) {
       this._reload(weapon);
     }
-    this._animate(dt, weapon, view);
   }
   _reload(weapon) {
     this.state = 'reload';
     this.t = 0;
     this.hitDone = false;
-    this.reloadT = weapon.reload;
+    this.reloadT = Math.max(0.2, weapon.reload);
+    this._reloadK = 0;
+    this._reloadStyle = reloadStyle(this.view, weapon.id);
     this.want = 0;
+    this.wantAlt = 0;
     if (this.cb.reload) {
-      this.cb.reload(weapon.id, weapon.reload);
+      this.cb.reload(weapon.id, this.reloadT);
     }
   }
+  // Cone half-angle in degrees for the next shot (the HUD draws exactly this).
   _spread(weapon) {
     const player = this.player,
-      move = clamp(player.speed / PLAYER.sprint, 0, 1) * (player.onGround ? 1 : 1.6) + (player.onGround ? 0 : 0.5);
-    return (
-      lerp(weapon.spread[0], weapon.spread[1], clamp(move * 0.55 + this.bloom / 6, 0, 1)) *
-      lerp(1, weapon.pellets > 1 ? 0.8 : 0.25, this.ads) *
-      (player.crouching && player.sliding <= 0 ? 0.75 : 1)
-    );
+      acc = weapon.spread,
+      speed = player.sliding > 0 ? Math.max(player.speed, PLAYER.walk * 1.4) : player.speed,
+      walkK = clamp((speed - 0.3) / (PLAYER.walk - 0.3), 0, 1.5);
+    let cone = acc[0] + acc[1] * walkK;
+    if (!player.onGround) {
+      cone += acc[2] * (0.6 + 0.4 * Math.min(1, walkK));
+    }
+    cone += this.bloom;
+    if (player.crouching && player.sliding <= 0) {
+      cone *= 0.8;
+    }
+    return cone * lerp(1, weapon.adsSpread ?? 0.5, this.ads);
   }
   get spread() {
     const weapon = this.W;
     return weapon ? this._spread(weapon) : 1;
   }
-  _dir(spreadDeg, out) {
-    const player = this.player,
-      aim = player.aim(out);
+  // A direction inside the cone: radius = cone × r (r in 0..1), so shots crowd the centre as in Counter-Strike.
+  _dir(spreadDeg, out, slot = null, turn = 0) {
+    const aim = this.player.aim(out);
     if (spreadDeg <= 0) {
       return aim;
     }
-    const tilt = Math.sqrt(Math.random()) * spreadDeg * DEG2RAD4,
+    let radiusK, around;
+    if (slot) {
+      radiusK = clamp(slot[0] + (Math.random() - 0.5) * 0.16, 0, 1);
+      around = slot[1] + turn + (Math.random() - 0.5) * 0.3;
+    } else {
+      radiusK = Math.random();
       around = Math.random() * Math.PI * 2;
-    tmpVecA.set(0, 1, 0);
-    tmpVecRight.cross(aim, tmpVecA).normalize();
-    tmpVecUp.cross(tmpVecRight, aim).normalize();
+    }
+    const tilt = radiusK * spreadDeg * DEG2RAD;
+    tmpA.set(0, 1, 0);
+    tmpRight.cross(aim, tmpA).normalize();
+    tmpUp.cross(tmpRight, aim).normalize();
     const rightK = Math.cos(around) * Math.sin(tilt),
       upK = Math.sin(around) * Math.sin(tilt),
-      fwdK = Math.cos(tilt);
+      fwdK = Math.cos(tilt),
+      ax = aim.x,
+      ay = aim.y,
+      az = aim.z;
     return out.set(
-      aim.x * fwdK + tmpVecRight.x * rightK + tmpVecUp.x * upK,
-      aim.y * fwdK + tmpVecRight.y * rightK + tmpVecUp.y * upK,
-      aim.z * fwdK + tmpVecRight.z * rightK + tmpVecUp.z * upK,
+      ax * fwdK + tmpRight.x * rightK + tmpUp.x * upK,
+      ay * fwdK + tmpRight.y * rightK + tmpUp.y * upK,
+      az * fwdK + tmpRight.z * rightK + tmpUp.z * upK,
     );
   }
-  _fire(weapon, ammo, count = 1) {
+  // ---- recoil: a learnable pattern accumulated into the aim, recovering after a short delay
+  _recoilShot(weapon, rounds, boost = 1) {
+    const R = weapon.recoil,
+      rec = this.rec,
+      k = lerp(1, R.ads ?? 0.8, this.ads) * (rounds > 1 ? 1.5 : 1) * boost,
+      step = patternStep(R.pattern, rec.i),
+      jitter = R.jitter || 0;
+    rec.p = Math.min(16, rec.p + step[0] * k + (Math.random() - 0.5) * jitter);
+    rec.y = clamp(rec.y + step[1] * k + (Math.random() - 0.5) * 2 * jitter, -10, 10);
+    rec.i++;
+    rec.t = 0;
+    // Applied at once, so a second shot in the same long frame already leaves along the kicked aim.
+    this._applyAim();
+  }
+  // Fixed 240 Hz steps, so the drift back (and the pattern reset) does not depend on the frame rate.
+  _recover(dt, weapon) {
+    const R = weapon.recoil,
+      rec = this.rec,
+      [rate, linear] = R.rate,
+      decay = Math.exp(-rate * RECOIL_STEP),
+      bloom = weapon.bloom;
+    rec.acc += dt;
+    while (rec.acc >= RECOIL_STEP) {
+      rec.acc -= RECOIL_STEP;
+      rec.t += RECOIL_STEP;
+      if (rec.t > R.delay) {
+        rec.p *= decay;
+        rec.y *= decay;
+        const len = Math.hypot(rec.p, rec.y);
+        if (len > 1e-4) {
+          const cut = Math.min(len, linear * RECOIL_STEP) / len;
+          rec.p -= rec.p * cut;
+          rec.y -= rec.y * cut;
+        }
+      }
+      if (rec.t > R.reset) {
+        rec.i = 0;
+      }
+      if (rec.t > bloom[2]) {
+        this.bloom = Math.max(0, this.bloom - bloom[3] * RECOIL_STEP);
+      }
+    }
+  }
+  // The recoil moves both the view and the bullets (player.aimOffsetP/Y; yaw is positive to the left).
+  _applyAim() {
+    const player = this.player;
+    player.aimOffsetP = this.rec.p;
+    player.aimOffsetY = -this.rec.y;
+    if (player._gunLegacy) this._syncLegacy();
+  }
+  _syncLegacy() {
+    const player = this.player;
+    player.recoilP = player.aimOffsetP;
+    player.recoilY = player.aimOffsetY;
+    player.recoilVP = 0;
+    player.recoilVY = 0;
+  }
+  // ---- one trigger pull
+  _fire(weapon, ammo, rounds = 1, boost = 1) {
     const player = this.player,
       view = this.view,
       fx = this.fx,
       playerStats = player.stats;
-    count = this.free ? count : Math.min(count, ammo.mag);
+    rounds = this.free ? rounds : Math.min(rounds, ammo.mag);
     if (!this.free) {
-      ammo.mag -= count;
+      ammo.mag -= rounds;
     }
-    const rpm = weapon.rpm * (1 + this.frenzy * 0.05 * playerStats.frenzy);
-    this.cd = 60 / rpm;
-    const eye = player.eyePos(new pc.Vec3()),
-      muzzle = view.muzzle(new pc.Vec3()),
+    this.spent[weapon.id] = (this.spent[weapon.id] || 0) + rounds;
+    const eye = player.eyePos(tmpEye),
+      muzzle = view.muzzle(tmpMuzzle),
       surgeK = player.surge > 0 ? 2 : 1;
     player.surge = 0;
-    let spread = this._spread(weapon),
-      hits = 0,
+    const spread = this._spread(weapon);
+    let hits = 0,
       kills = 0;
-    for (let n = 0; n < count; n++) {
+    this._knock.clear();
+    this._killed.length = 0;
+    if (this.cb.volley) this.cb.volley(true);
+    for (let n = 0; n < rounds; n++) {
       if (weapon.kind === 'bullet') {
-        const pellets = weapon.pellets || 1;
+        const pellets = weapon.pellets || 1,
+          turn = Math.random() * Math.PI * 2;
         for (let j = 0; j < pellets; j++) {
-          const result = this._bullet(weapon, eye, muzzle, this._dir(spread, new pc.Vec3()), surgeK, j === 0);
+          const dir = this._dir(spread, tmpDir, pelletSlot(j, pellets), turn),
+            result = this._bullet(weapon, eye, muzzle, dir, surgeK, j, pellets);
           hits += result.hits;
           kills += result.kills;
         }
       } else {
-        let dir = this._dir(spread, new pc.Vec3()),
-          dist = 60,
-          solidHit = this.level.solids.ray(eye.x, eye.y, eye.z, dir.x, dir.y, dir.z, 120, 'shot'),
-          mobHit = this.mobs.rayHit(eye.x, eye.y, eye.z, dir.x, dir.y, dir.z, 120);
-        if (solidHit) {
-          dist = solidHit.t;
-        }
-        if (mobHit && mobHit.t < dist) {
-          dist = mobHit.t;
-        }
-        dist = Math.max(dist, 6);
-        const aimX = eye.x + dir.x * dist,
-          aimY = eye.y + dir.y * dist + (weapon.kind === 'lob' ? dist * 0.045 : 0),
-          aimZ = eye.z + dir.z * dist,
-          dx = aimX - muzzle.x,
-          dy = aimY - muzzle.y,
-          dz = aimZ - muzzle.z,
-          len = Math.hypot(dx, dy, dz) || 1,
-          cluster = weapon.cluster || 1;
-        for (let k = 0; k < cluster; k++) {
-          const jitterX = cluster > 1 ? (Math.random() - 0.5) * 0.16 : 0,
-            jitterZ = cluster > 1 ? (Math.random() - 0.5) * 0.16 : 0;
-          this.shots.fire({
-            x: muzzle.x,
-            y: muzzle.y,
-            z: muzzle.z,
-            vx: (dx / len + jitterX) * weapon.speed,
-            vy: (dy / len) * weapon.speed,
-            vz: (dz / len + jitterZ) * weapon.speed,
-            grav: weapon.gravity || 0,
-            look: weapon.kind === 'lob' ? 'jar' : 'bolt',
-            color: weapon.tracer,
-            owner: 'player',
-            dmg: weapon.dmg * surgeK * (cluster > 1 ? 0.5 : 1),
-            blast: weapon.blast ? [weapon.blast[0] * (cluster > 1 ? 0.75 : 1), weapon.blast[1] * surgeK * (cluster > 1 ? 0.5 : 1)] : null,
-            life: 4,
-            homing: weapon.homing || 0,
-            W: weapon,
-            radius: weapon.kind === 'lob' ? 0.2 : 0.14,
-            pool: weapon.pool || 0,
-          });
-        }
+        this._projectile(weapon, eye, muzzle, spread, surgeK);
       }
     }
-    const _ = count > 1 ? 1.5 : 1;
-    view.kickV += weapon.kick * 46 * _;
-    view.climbV += weapon.recoil[0] * 3.4 * _;
-    view.twistV += (Math.random() - 0.5) * 60 * weapon.kick * 9;
-    view.slideT = 1;
+    this._applyKnock(weapon);
+    if (this.cb.volley) this.cb.volley(false);
+    // Kill splats on the ground under the beasts that died to this pull.
+    for (const mob of this._killed) {
+      const groundY = this.level.heightAt ? this.level.heightAt(mob.x, mob.z) : mob.y;
+      fx.decal && fx.decal('splat', mob.x, groundY, mob.z, 0, 1, 0, clamp(mob.r * 0.9, 0.4, 1.1), mob.colors);
+    }
+    // ---- feel: everything starts on this frame
+    const doubleK = rounds > 1 ? 1.5 : 1;
+    this._recoilShot(weapon, rounds, boost);
+    this.bloom = Math.min(weapon.bloom[1], this.bloom + weapon.bloom[0] * rounds);
+    this.sinceShot = 0;
+    const kick = weapon.kick,
+      kickK = doubleK * boost,
+      side = Math.random() < 0.5 ? -1 : 1;
+    this.kick.z.x = Math.min(kick[0] * 2.4, this.kick.z.x + kick[0] * kickK);
+    this.kick.p.x = Math.min(kick[1] * 2.4, this.kick.p.x + kick[1] * kickK);
+    this.kick.r.x = clamp(this.kick.r.x + side * kick[2] * kickK, -kick[2] * 2.5, kick[2] * 2.5);
+    this.kick.y.x = clamp(this.kick.y.x + side * kick[2] * 0.35 * kickK, -kick[2], kick[2]);
+    view.slide.x = 1;
+    view.slide.v = 0;
     view.spinTo += partTravel(weapon.id, 'spin');
-    view.flashT = 0.05;
+    view.flashT = GUN.flashTime;
+    view.flashN = GUN.flashFrames;
     view.heat = Math.min(1, view.heat + 0.12);
     if (weapon.id === 'rifle') {
-      view.pumpT = 1;
+      view.boltT = 0;
+      view.boltCase = true;
     }
-    player.kick(weapon.recoil[0] * lerp(1, 0.65, this.ads) * _, (Math.random() - 0.5) * 2 * weapon.recoil[1]);
-    this.bloom = Math.min(6, this.bloom + weapon.bloom * _);
-    fx.shake(weapon.kick * 0.9 * _);
+    const punch = weapon.punch;
+    player.viewPunch(punch[0] * doubleK * boost * lerp(1, 0.7, this.ads), punch[1] * side, punch[2] * -side * doubleK);
+    if (weapon.fov) {
+      player.fovPunch(weapon.fov * doubleK * boost * (this.scoped ? 0.3 : 1));
+    }
+    fx.shake(weapon.shake * doubleK * boost);
+    const aim = player.aim(tmpAim);
     if (weapon.kind === 'bullet') {
-      fx.burst('muzzle', muzzle.x, muzzle.y, muzzle.z, weapon.pellets > 1 ? 9 : 4, weapon.pellets > 1 ? 1.5 : 1, {
-        dir: [player.aim(tmpVecA).x, tmpVecA.y, tmpVecA.z],
-        angle: 22,
+      const heavy = weapon.pellets > 1 || weapon.id === 'rifle';
+      fx.burst('muzzle', muzzle.x, muzzle.y, muzzle.z, heavy ? 10 : 5, heavy ? 1.6 : 1.1, {
+        dir: [aim.x, aim.y, aim.z],
+        angle: 24,
         flat: true,
       });
-      if (weapon.pellets > 1 || !weapon.auto) {
-        fx.burst(
-          'gunsmoke',
-          muzzle.x + tmpVecA.x * 0.5,
-          muzzle.y + tmpVecA.y * 0.5,
-          muzzle.z + tmpVecA.z * 0.5,
-          weapon.pellets > 1 ? 4 : 2,
-          1,
-          {
-            dir: [tmpVecA.x, tmpVecA.y + 0.2, tmpVecA.z],
-            angle: 30,
-          },
-        );
-      }
-      fx.flash(muzzle.x, muzzle.y, muzzle.z, '#ffc070', weapon.pellets > 1 ? 5 : 3, 10, 0.06);
-      if (view.parts.eject && weapon.id !== 'revolver' && weapon.id !== 'shotgun') {
-        const ejectPos = view.eject(tmpVecRight);
-        tmpVecUp.set(1, 0, 0);
-        this.engine.camera.getWorldTransform().transformVector(tmpVecUp, tmpVecUp);
-        fx.burst('shell', ejectPos.x, ejectPos.y, ejectPos.z, 1, 1, {
-          dir: [tmpVecUp.x, tmpVecUp.y + 0.9, tmpVecUp.z],
-          angle: 18,
-          vel: [player.vel.x, 0, player.vel.z],
+      // An automatic leaves a thin wisp now and then; a full puff every shot would pile up over the target.
+      if (!weapon.auto || Math.random() < 0.35) {
+        fx.burst('gunsmoke', muzzle.x + aim.x * 0.3, muzzle.y + aim.y * 0.3 + 0.03, muzzle.z + aim.z * 0.3, heavy ? 5 : weapon.auto ? 1 : 3, heavy ? 2 : weapon.auto ? 0.8 : 1.5, {
+          dir: [aim.x * 0.5, aim.y * 0.5 + 0.6, aim.z * 0.5],
+          angle: 28,
+          speed: 0.6,
         });
       }
+      // The flash light sits half a metre out so it lights the world and only grazes the gun.
+      fx.flash(muzzle.x + aim.x * 0.5, muzzle.y + aim.y * 0.5, muzzle.z + aim.z * 0.5, '#ffb35a', heavy ? 6 : weapon.auto ? 2.4 : 3.8, 12, 0.07);
+      if (weapon.id === 'nailer') {
+        this._ejectCasing(view, 'brass');
+      }
     } else {
-      fx.burst('energy', muzzle.x, muzzle.y, muzzle.z, 6, 1, {
+      fx.burst('energy', muzzle.x, muzzle.y, muzzle.z, 8, 1.1, {
         colors: [weapon.tracer, '#fffbe8'],
-        dir: [player.aim(tmpVecA).x, tmpVecA.y, tmpVecA.z],
+        dir: [aim.x, aim.y, aim.z],
         angle: 30,
       });
-      fx.flash(muzzle.x, muzzle.y, muzzle.z, weapon.tracer, 3.5, 10, 0.08);
+      fx.flash(muzzle.x + aim.x * 0.5, muzzle.y + aim.y * 0.5, muzzle.z + aim.z * 0.5, weapon.tracer, 3.5, 11, 0.08);
+      if (weapon.kind === 'lob') {
+        fx.burst('gunsmoke', muzzle.x + aim.x * 0.5, muzzle.y + aim.y * 0.5, muzzle.z + aim.z * 0.5, 5, 2.2, {
+          dir: [aim.x, aim.y + 0.3, aim.z],
+          angle: 30,
+          speed: 0.5,
+        });
+      }
     }
     this.mobs.hear(player.pos.x, player.pos.z, weapon.id === 'arc' ? 25 : 55);
     if (this.cb.shot) {
-      this.cb.shot(weapon, count, hits, kills);
+      this.cb.shot(weapon, rounds, hits, kills, false, doubleK * boost);
     }
   }
-  _bullet(weapon, eye, muzzle, dir, dmgK, first) {
-    let fx = this.fx,
+  // One hitscan ray from the eye along the true aim: pierces beasts (never the same one twice), stops at the world.
+  _bullet(weapon, eye, muzzle, dir, dmgK, pellet, pellets) {
+    const fx = this.fx,
       level = this.level,
       playerStats = this.player.stats,
       solidHit = level.solids.ray(eye.x, eye.y, eye.z, dir.x, dir.y, dir.z, weapon.range, 'shot'),
@@ -718,61 +1162,94 @@ class Arsenal {
             ground: solidHit.ground,
           }
         : null,
-      endDist = maxDist,
+      struck = this._struck,
+      first = pellet === 0;
+    struck.clear();
+    let endDist = maxDist,
       pierceLeft = 1 + (weapon.pierce || 0),
-      _ = 0,
+      start = 0,
       skipMob = null,
       hits = 0,
       kills = 0,
-      firstHit = true;
-    for (; pierceLeft > 0; ) {
+      guard = 0;
+    while (pierceLeft > 0 && guard++ < 24) {
       const mobHit = this.mobs.rayHit(
-        eye.x + dir.x * _,
-        eye.y + dir.y * _,
-        eye.z + dir.z * _,
+        eye.x + dir.x * start,
+        eye.y + dir.y * start,
+        eye.z + dir.z * start,
         dir.x,
         dir.y,
         dir.z,
-        maxDist - _,
-        0,
+        maxDist - start,
+        GUN.hitPad,
         skipMob,
       );
       if (!mobHit) break;
-      const dist = _ + mobHit.t,
-        mob = mobHit.mob,
-        falloffK = weapon.falloff ? lerp(1, weapon.falloff[2], smoothstep2(weapon.falloff[0], weapon.falloff[1], dist)) : 1,
+      const mob = mobHit.mob,
+        dist = start + mobHit.t;
+      if (struck.has(mob)) {
+        // Still inside a beast this bullet already went through: step on past it (P26).
+        start = dist + 0.08;
+        skipMob = mob;
+        continue;
+      }
+      const hitX = mobHit.x,
+        hitY = mobHit.y,
+        hitZ = mobHit.z,
+        zone = mobHit.zone,
+        part = mobHit.part,
+        falloffK = weapon.falloff ? lerp(1, weapon.falloff[2], smoothstep(weapon.falloff[0], weapon.falloff[1], dist)) : 1,
         crit = playerStats.crit > 0 && Math.random() < playerStats.crit,
-        result = this.mobs.damage(mob, weapon.dmg * falloffK * dmgK * (firstHit ? 1 : 0.7) * (crit ? 2 : 1), {
-          zone: mobHit.zone,
-          part: mobHit.part,
+        result = this.mobs.damage(mob, weapon.dmg * falloffK * dmgK * (hits ? 0.7 : 1) * (crit ? 2 : 1), {
+          zone: zone,
+          part: part,
           headK: weapon.head * playerStats.weak,
-          weakK: playerStats.weak,
-          x: mobHit.x,
-          y: mobHit.y,
-          z: mobHit.z,
+          weakK: weapon.weak * playerStats.weak,
+          x: hitX,
+          y: hitY,
+          z: hitZ,
           dx: dir.x,
           dz: dir.z,
           owner: this.player,
-          knock: weapon.knock || (weapon.pellets > 1 ? 2 : 1.2),
+          knock: 0,
           crit: crit,
           weapon: weapon.id,
           burn: weapon.burn || 0,
           slow: playerStats.tar ? 1.6 + playerStats.tar : 0,
         });
+      struck.add(mob);
       hits++;
+      // Knock-back is summed over the pellets and applied once per pull, capped (P33).
+      const knock = this._knock.get(mob);
+      const share = ((weapon.knock || 1) / pellets) * falloffK;
+      if (knock) {
+        knock.k += share;
+      } else {
+        this._knock.set(mob, { k: share, dx: dir.x, dz: dir.z });
+      }
       if (result.killed) {
         kills++;
+        this._killed.push(mob);
       }
-      fx.burst(result.crit ? 'crit' : 'hit', mobHit.x, mobHit.y, mobHit.z, result.crit ? 7 : 4, 1, {
+      fx.burst(result.crit ? 'crit' : 'hit', hitX, hitY, hitZ, pellets > 1 ? 2 : result.crit ? 7 : 4, 1, {
         dir: [-dir.x, 0.4, -dir.z],
         angle: 55,
       });
-      fx.burst('gib', mobHit.x, mobHit.y, mobHit.z, 2, 0.45, {
-        colors: mob.colors,
-        dir: [-dir.x, 0.6, -dir.z],
-        angle: 50,
-        speed: 0.6,
-      });
+      if (mob.colors && mob.colors.length) {
+        fx.burst('gib', hitX, hitY, hitZ, pellets > 1 ? 1 : 2, 0.45, {
+          colors: mob.colors,
+          dir: [-dir.x, 0.6, -dir.z],
+          angle: 50,
+          speed: 0.6,
+        });
+        // A splat on whatever is right behind the beast.
+        if (hits === 1 && Math.random() < (pellets > 1 ? 0.2 : 0.6)) {
+          const behind = level.solids.ray(hitX, hitY, hitZ, dir.x, dir.y - 0.25, dir.z, 3, 'shot');
+          if (behind && fx.decal) {
+            fx.decal('splat', behind.x, behind.y, behind.z, behind.nx, behind.ny, behind.nz, 0.28 + Math.random() * 0.25, mob.colors);
+          }
+        }
+      }
       if (this.cb.hit) {
         this.cb.hit(mob, result, mobHit);
       }
@@ -780,33 +1257,37 @@ class Arsenal {
         const ammo = this.ammo[weapon.id];
         ammo.mag = Math.min(weapon.mag, ammo.mag + 1);
       }
-      if (firstHit && playerStats.ricochet > 0) {
-        this._ricochet(mob, mobHit, weapon, playerStats.ricochet);
+      if (hits === 1 && playerStats.ricochet > 0) {
+        this._ricochet(mob, hitX, hitY, hitZ, weapon, playerStats.ricochet);
       }
       if (weapon.blast && weapon.kind === 'bullet') {
-        this.mobs.blast(mobHit.x, mobHit.y, mobHit.z, weapon.blast[0], weapon.blast[1], {
+        this.mobs.blast(hitX, hitY, hitZ, weapon.blast[0], weapon.blast[1], {
           owner: this.player,
           skip: mob,
+          weapon: weapon.id,
         });
-        fx.explode(mobHit.x, mobHit.y, mobHit.z, weapon.blast[0] * 0.8);
+        fx.explode(hitX, hitY, hitZ, weapon.blast[0] * 0.8);
+        if (this.cb.sfx) this.cb.sfx('explode', hitX, hitZ);
       }
-      firstHit = false;
       pierceLeft--;
-      _ = dist + 0.05;
+      start = dist + 0.05;
       skipMob = mob;
-      endDist = dist;
-      if (pierceLeft > 0) {
-        endDist = maxDist;
-      }
+      endDist = pierceLeft > 0 ? maxDist : dist;
     }
-    if ((pierceLeft > 0 || hits === 0) && ((endDist = maxDist), worldHit)) {
-      const surf = worldHit.ground
-        ? level.terrain.isWater(worldHit.x, worldHit.z)
-          ? 'water'
-          : 'ground'
-        : (worldHit.solid && worldHit.solid.surf) || 'wood';
-      fx.impact(surf, worldHit.x, worldHit.y, worldHit.z, worldHit.nx, worldHit.ny, worldHit.nz, weapon.pellets > 1 ? 0.6 : 1);
-      if (worldHit.solid && worldHit.solid.ref && worldHit.solid.ref.hurt) {
+    if ((pierceLeft > 0 || hits === 0) && worldHit) {
+      endDist = maxDist;
+      const water = worldHit.ground && level.terrain.isWater(worldHit.x, worldHit.z),
+        surf = worldHit.ground ? (water ? 'water' : 'ground') : (worldHit.solid && worldHit.solid.surf) || 'wood';
+      fx.impact(surf, worldHit.x, worldHit.y, worldHit.z, worldHit.nx, worldHit.ny, worldHit.nz, pellets > 1 ? 0.5 : 1);
+      // Bullet holes stay on terrain and fixed solids (not on water or on props that break).
+      const breakable = worldHit.solid && worldHit.solid.ref && worldHit.solid.ref.hurt;
+      if (!water && !breakable && fx.decal) {
+        fx.decal('hole', worldHit.x, worldHit.y, worldHit.z, worldHit.nx, worldHit.ny, worldHit.nz, (pellets > 1 ? 0.07 : 0.1) * (surf === 'ground' ? 1.7 : 1), surf);
+      }
+      if (pellet < 2 && this.cb.impact) {
+        this.cb.impact(surf, worldHit.x, worldHit.y, worldHit.z);
+      }
+      if (breakable) {
         worldHit.solid.ref.hurt(weapon.dmg * dmgK, {
           owner: this.player,
           x: worldHit.x,
@@ -820,11 +1301,14 @@ class Arsenal {
       if (weapon.blast && weapon.kind === 'bullet' && hits === 0) {
         this.mobs.blast(worldHit.x, worldHit.y, worldHit.z, weapon.blast[0], weapon.blast[1], {
           owner: this.player,
+          weapon: weapon.id,
         });
         fx.explode(worldHit.x, worldHit.y, worldHit.z, weapon.blast[0] * 0.8);
+        if (this.cb.sfx) this.cb.sfx('explode', worldHit.x, worldHit.z);
       }
     }
-    if (first || Math.random() < 0.6) {
+    // Tracer from the muzzle to the point the eye ray really hit; it leaves on this frame.
+    if (first || Math.random() < 0.35) {
       fx.tracer(
         muzzle.x,
         muzzle.y,
@@ -833,9 +1317,9 @@ class Arsenal {
         eye.y + dir.y * endDist,
         eye.z + dir.z * endDist,
         weapon.tracer,
-        weapon.pellets > 1 ? 0.028 : weapon.id === 'rifle' ? 0.06 : 0.04,
-        weapon.id === 'rifle' ? 380 : 230,
-        weapon.id === 'rifle' ? 16 : 8,
+        pellets > 1 ? 0.022 : weapon.id === 'rifle' ? 0.05 : 0.032,
+        GUN.tracerSpeed,
+        weapon.id === 'rifle' ? 14 : pellets > 1 ? 4 : 8,
       );
     }
     return {
@@ -843,20 +1327,100 @@ class Arsenal {
       kills: kills,
     };
   }
-  _ricochet(fromMob, hit, weapon, bounces) {
-    let prevMob = fromMob,
-      fromX = hit.x,
-      fromY = hit.y,
-      fromZ = hit.z,
-      struck = /* @__PURE__ */ new Set([fromMob]);
+  // One shove per beast per pull: the pellets' shares summed, never more than the gun's knock.
+  _applyKnock(weapon) {
+    for (const [mob, knock] of this._knock) {
+      if (!mob.alive || mob.def.boss || mob.def.still) continue;
+      const len = Math.hypot(knock.dx, knock.dz) || 1,
+        k = Math.min(knock.k, weapon.knock || 1) / (mob.def.elite ? 3 : 1) / Math.max(0.6, mob.r);
+      mob.vx += (knock.dx / len) * k;
+      mob.vz += (knock.dz / len) * k;
+    }
+    this._knock.clear();
+  }
+  _projectile(weapon, eye, muzzle, spread, surgeK) {
+    const dir = this._dir(spread, tmpDir),
+      solids = this.level.solids;
+    let dist = 60;
+    const solidHit = solids.ray(eye.x, eye.y, eye.z, dir.x, dir.y, dir.z, 120, 'shot');
+    if (solidHit) {
+      dist = solidHit.t;
+    }
+    const mobHit = this.mobs.rayHit(eye.x, eye.y, eye.z, dir.x, dir.y, dir.z, 120);
+    if (mobHit && mobHit.t < dist) {
+      dist = mobHit.t;
+    }
+    dist = Math.max(dist, 4);
+    // Spawn at the muzzle only if nothing is between it and the eye (P25), else at the eye.
+    const toX = muzzle.x - eye.x,
+      toY = muzzle.y - eye.y,
+      toZ = muzzle.z - eye.z,
+      toLen = Math.hypot(toX, toY, toZ) || 1,
+      blocked = solids.ray(eye.x, eye.y, eye.z, toX / toLen, toY / toLen, toZ / toLen, toLen + 0.15, 'shot'),
+      from = blocked ? tmpB.set(eye.x + dir.x * 0.25, eye.y + dir.y * 0.25 - 0.05, eye.z + dir.z * 0.25) : tmpB.copy(muzzle),
+      aimX = eye.x + dir.x * dist,
+      aimY = eye.y + dir.y * dist,
+      aimZ = eye.z + dir.z * dist,
+      cluster = weapon.cluster || 1;
+    let vx, vy, vz;
+    const speed = weapon.speed,
+      dx = aimX - from.x,
+      dy = aimY - from.y,
+      dz = aimZ - from.z;
+    if (weapon.kind === 'lob' && weapon.gravity) {
+      // Ballistic: the low arc that lands on the crosshair point; out of reach → 45°.
+      const flat = Math.hypot(dx, dz) || 1e-3,
+        g = weapon.gravity,
+        v2 = speed * speed,
+        disc = v2 * v2 - g * (g * flat * flat + 2 * dy * v2),
+        angle = disc >= 0 ? Math.atan2(v2 - Math.sqrt(disc), g * flat) : Math.PI / 4;
+      vx = (dx / flat) * Math.cos(angle) * speed;
+      vz = (dz / flat) * Math.cos(angle) * speed;
+      vy = Math.sin(angle) * speed;
+    } else {
+      const len = Math.hypot(dx, dy, dz) || 1;
+      vx = (dx / len) * speed;
+      vy = (dy / len) * speed;
+      vz = (dz / len) * speed;
+    }
+    for (let k = 0; k < cluster; k++) {
+      const jitterX = cluster > 1 ? (Math.random() - 0.5) * 0.16 * speed : 0,
+        jitterZ = cluster > 1 ? (Math.random() - 0.5) * 0.16 * speed : 0;
+      this.shots.fire({
+        x: from.x,
+        y: from.y,
+        z: from.z,
+        vx: vx + jitterX,
+        vy: vy,
+        vz: vz + jitterZ,
+        grav: weapon.gravity || 0,
+        look: weapon.kind === 'lob' ? 'jar' : 'bolt',
+        color: weapon.tracer,
+        owner: 'player',
+        dmg: weapon.dmg * surgeK * (cluster > 1 ? 0.5 : 1),
+        blast: weapon.blast ? [weapon.blast[0] * (cluster > 1 ? 0.75 : 1), weapon.blast[1] * surgeK * (cluster > 1 ? 0.5 : 1)] : null,
+        life: weapon.kind === 'lob' ? 4 : clamp((weapon.range || 90) / speed, 0.6, 5),
+        homing: weapon.homing || 0,
+        W: weapon,
+        radius: weapon.kind === 'lob' ? 0.2 : 0.14,
+        pool: weapon.pool || 0,
+      });
+    }
+  }
+  _ricochet(fromMob, fromX, fromY, fromZ, weapon, bounces) {
+    let prevMob = fromMob;
+    const struck = new Set([fromMob]);
     for (let i = 0; i < bounces; i++) {
-      const mob = this.mobs.nearest(prevMob.x, prevMob.z, 8, (mob) => !struck.has(mob));
+      const mob = this.mobs.nearest(prevMob.x, prevMob.z, 8, (candidate) => !struck.has(candidate));
       if (!mob) {
         return;
       }
-      const centre = this.mobs.centre(mob);
-      this.fx.tracer(fromX, fromY, fromZ, centre.x, centre.y, centre.z, '#ffe9a8', 0.03, 200, 4);
-      this.mobs.damage(mob, weapon.dmg * 0.5, {
+      const centre = this.mobs.centre(mob, tmpA);
+      if (!this.level.solids.sees(fromX, fromY, fromZ, centre.x, centre.y, centre.z)) {
+        return;
+      }
+      this.fx.tracer(fromX, fromY, fromZ, centre.x, centre.y, centre.z, '#ffe9a8', 0.03, 400, 4);
+      const result = this.mobs.damage(mob, weapon.dmg * 0.5, {
         zone: 'body',
         owner: this.player,
         weapon: weapon.id,
@@ -865,20 +1429,11 @@ class Arsenal {
         z: centre.z,
       });
       if (this.cb.hit) {
-        this.cb.hit(
-          mob,
-          {
-            dealt: Math.round(weapon.dmg * 0.5),
-            killed: !mob.alive,
-            crit: false,
-            zone: 'body',
-          },
-          {
-            x: centre.x,
-            y: centre.y,
-            z: centre.z,
-          },
-        );
+        this.cb.hit(mob, result, {
+          x: centre.x,
+          y: centre.y,
+          z: centre.z,
+        });
       }
       struck.add(mob);
       prevMob = mob;
@@ -888,16 +1443,19 @@ class Arsenal {
     }
   }
   _charged(dt, weapon, ammo, canAct, input) {
-    const view = this.view;
-    if (this.state !== 'ready') {
+    const view = this.view,
+      cd = (this.cds[weapon.id] = Math.max(0, (this.cds[weapon.id] || 0) - dt));
+    // A charge held at death, a pause or a swap is dropped, never released (P30).
+    if (this.state !== 'ready' || !canAct) {
       this.charge = 0;
       return;
     }
-    if (canAct && input.down.fire && (ammo.mag > 0 || this.free) && this.cd <= 0) {
+    if (input.down.fire && (ammo.mag > 0 || this.free) && cd <= 0) {
+      if (this.charge <= 0 && this.cb.sfx) this.cb.sfx('charge_up');
       this.charge = Math.min(1, this.charge + dt / 1.1);
       view.heat = this.charge;
       if (Math.random() < dt * 40 * this.charge) {
-        const muzzlePos = view.muzzle(tmpVecA);
+        const muzzlePos = view.muzzle(tmpA);
         this.fx.burst('energy', muzzlePos.x, muzzlePos.y, muzzlePos.z, 1, 0.6 + this.charge, {
           colors: [weapon.tracer, '#fffbe8'],
           speed: 0.4,
@@ -911,15 +1469,29 @@ class Arsenal {
           ...weapon,
           dmg: weapon.dmg * (1 + charge * 4.5),
           blast: [weapon.blast[0] * (1 + charge * 1.6), weapon.blast[1] * (1 + charge * 4)],
-          kick: weapon.kick * (1 + charge * 2),
-          recoil: [weapon.recoil[0] * (1 + charge * 2), weapon.recoil[1]],
         };
       ammo.mag -= Math.max(0, spent - 1);
-      this._fire(boosted, ammo, 1);
-    } else {
-      if (ammo.mag <= 0 && ammo.reserve > 0 && canAct && input.hit.fire) {
-        this._reload(weapon);
-      }
+      this._fire(boosted, ammo, 1, 1 + charge * 2);
+      this.cds[weapon.id] = 60 / weapon.rpm;
+    } else if (ammo.mag <= 0 && ammo.reserve > 0 && canAct && input.hit.fire) {
+      if (this.cb.dry) this.cb.dry();
+      this._reload(weapon);
+    }
+  }
+  // The hum is kept alive every frame the beam is on, so it also stops when the game pauses mid-beam.
+  _setBeam(on) {
+    if (on || this._beamSound) {
+      this._beamSound = on;
+      if (this.cb.beam) this.cb.beam(on);
+    }
+  }
+  _beamRegen(weaponId, dt) {
+    const stats = this.stats(weaponId);
+    if (stats.kind !== 'beam') return;
+    const ammo = this.ammo[weaponId];
+    this.sinceBeam[weaponId] = (this.sinceBeam[weaponId] || 0) + dt;
+    if (this.sinceBeam[weaponId] > stats.regenDelay) {
+      ammo.mag = Math.min(stats.mag, ammo.mag + stats.regen * dt);
     }
   }
   _beam(dt, weapon, ammo, firing) {
@@ -928,18 +1500,17 @@ class Arsenal {
       fx = this.fx,
       playerStats = player.stats;
     if (!firing || ammo.mag <= 0) {
-      this.sinceBeam = (this.sinceBeam || 0) + dt;
-      if (this.sinceBeam > weapon.regenDelay) {
-        ammo.mag = Math.min(weapon.mag, ammo.mag + weapon.regen * dt);
-      }
+      this._setBeam(false);
+      this._beamRegen(weapon.id, dt);
       view.heat = Math.max(0, view.heat - dt * 2);
       if (firing && ammo.mag <= 0 && this.input.hit.fire && this.cb.dry) {
         this.cb.dry();
       }
       return;
     }
-    this.sinceBeam = 0;
+    this.sinceBeam[weapon.id] = 0;
     this.beamOn = true;
+    this._setBeam(true);
     if (!this.free) {
       ammo.mag = Math.max(0, ammo.mag - weapon.drain * dt);
     }
@@ -947,25 +1518,43 @@ class Arsenal {
     view.spinTo += 720 * dt;
     this.beamAcc += dt;
     const tick = 0.08;
-    if (this.beamAcc < tick) {
-      return;
+    // Ticks on a fixed clock: a long frame runs the ticks it owes (at most three).
+    let ticks = 0;
+    while (this.beamAcc >= tick && ticks < 3) {
+      this.beamAcc -= tick;
+      ticks++;
+      this._beamTick(weapon, tick, playerStats);
     }
-    this.beamAcc -= tick;
-    let eye = player.eyePos(new pc.Vec3()),
-      aim = player.aim(new pc.Vec3()),
-      muzzle = view.muzzle(new pc.Vec3()),
-      target = null,
-      targetPos = new pc.Vec3(),
-      _ = this.mobs.rayHit(eye.x, eye.y, eye.z, aim.x, aim.y, aim.z, weapon.range, 0.25),
-      solidHit = this.level.solids.ray(eye.x, eye.y, eye.z, aim.x, aim.y, aim.z, weapon.range, 'shot');
-    if (_ && (!solidHit || _.t < solidHit.t)) {
-      target = _.mob;
-      targetPos.set(_.x, _.y, _.z);
+    if (this.beamAcc > tick) this.beamAcc = tick;
+  }
+  _beamTick(weapon, tick, playerStats) {
+    const player = this.player,
+      view = this.view,
+      fx = this.fx,
+      eye = player.eyePos(tmpEye),
+      aim = player.aim(tmpAim),
+      muzzle = view.muzzle(tmpMuzzle),
+      targetPos = tmpB,
+      mobHit = this.mobs.rayHit(eye.x, eye.y, eye.z, aim.x, aim.y, aim.z, weapon.range, 0.25),
+      mobT = mobHit ? mobHit.t : 1 / 0,
+      mobRef = mobHit ? mobHit.mob : null,
+      mobX = mobHit ? mobHit.x : 0,
+      mobY = mobHit ? mobHit.y : 0,
+      mobZ = mobHit ? mobHit.z : 0,
+      // The collision grid returns one shared result: copy it before any other ray runs (P23).
+      wallRaw = this.level.solids.ray(eye.x, eye.y, eye.z, aim.x, aim.y, aim.z, weapon.range, 'shot'),
+      wall = wallRaw
+        ? { t: wallRaw.t, x: wallRaw.x, y: wallRaw.y, z: wallRaw.z, nx: wallRaw.nx, ny: wallRaw.ny, nz: wallRaw.nz, solid: wallRaw.solid }
+        : null;
+    let target = null;
+    if (mobRef && (!wall || mobT < wall.t)) {
+      target = mobRef;
+      targetPos.set(mobX, mobY, mobZ);
     } else {
       let bestDot = 0.965;
       for (const mob of this.mobs.list) {
         if (!mob.alive) continue;
-        const centre = this.mobs.centre(mob, tmpVecA),
+        const centre = this.mobs.centre(mob, tmpA),
           dx = centre.x - eye.x,
           dy = centre.y - eye.y,
           dz = centre.z - eye.z,
@@ -980,64 +1569,67 @@ class Arsenal {
       }
     }
     const tickDmg = weapon.dmg * tick;
+    if (this.cb.volley) this.cb.volley(true);
     if (target) {
-      let from = muzzle,
+      let fromX = muzzle.x,
+        fromY = muzzle.y,
+        fromZ = muzzle.z,
         chainMob = target,
-        dmgK = 1,
-        struck = /* @__PURE__ */ new Set();
+        dmgK = 1;
+      const struck = new Set();
       for (let link = 0; link <= weapon.chain[0] && chainMob; link++) {
-        const pos = link === 0 ? targetPos : this.mobs.centre(chainMob, new pc.Vec3());
-        fx.bolt(from.x, from.y, from.z, pos.x, pos.y, pos.z, link ? weapon.tracer : '#fffbe8', link ? 0.05 : 0.07, 0.09, 0.3);
+        const pos = link === 0 ? targetPos : this.mobs.centre(chainMob, tmpA),
+          px = pos.x,
+          py = pos.y,
+          pz = pos.z;
+        fx.bolt(fromX, fromY, fromZ, px, py, pz, link ? weapon.tracer : '#fffbe8', link ? 0.05 : 0.07, 0.09, 0.3);
         if (link === 0) {
-          fx.bolt(from.x, from.y, from.z, pos.x, pos.y, pos.z, weapon.tracer, 0.12, 0.07, 0.4);
+          fx.bolt(fromX, fromY, fromZ, px, py, pz, weapon.tracer, 0.12, 0.07, 0.4);
         }
         const result = this.mobs.damage(chainMob, tickDmg * dmgK, {
           zone: 'body',
           owner: player,
           weapon: weapon.id,
-          x: pos.x,
-          y: pos.y,
-          z: pos.z,
+          x: px,
+          y: py,
+          z: pz,
           stun: weapon.stun || 0,
           slow: playerStats.tar ? 1.6 : 0,
           quiet: true,
         });
         if (Math.random() < 0.5) {
-          fx.burst('energy', pos.x, pos.y, pos.z, 2, 0.9, {
+          fx.burst('energy', px, py, pz, 2, 0.9, {
             colors: [weapon.tracer, '#fffbe8'],
           });
         }
         if (this.cb.hit) {
-          this.cb.hit(
-            chainMob,
-            result,
-            {
-              x: pos.x,
-              y: pos.y,
-              z: pos.z,
-            },
-            true,
-          );
+          this.cb.hit(chainMob, result, { x: px, y: py, z: pz }, true);
         }
         struck.add(chainMob);
-        from = pos.clone ? pos.clone() : pos;
+        fromX = px;
+        fromY = py;
+        fromZ = pz;
         dmgK *= weapon.chain[2];
         chainMob = this.mobs.nearest(chainMob.x, chainMob.z, weapon.chain[1], (mob) => !struck.has(mob));
       }
     } else {
-      const dist = solidHit ? solidHit.t : weapon.range,
+      const dist = wall ? wall.t : weapon.range,
         endX = eye.x + aim.x * dist,
         endY = eye.y + aim.y * dist,
         endZ = eye.z + aim.z * dist;
       fx.bolt(muzzle.x, muzzle.y, muzzle.z, endX, endY, endZ, weapon.tracer, 0.05, 0.08, 0.5);
-      if (solidHit) {
+      if (wall) {
         fx.burst('spark', endX, endY, endZ, 3, 1, {
-          dir: [solidHit.nx, solidHit.ny + 0.3, solidHit.nz],
+          dir: [wall.nx, wall.ny + 0.3, wall.nz],
           angle: 60,
         });
-        if (solidHit.solid && solidHit.solid.ref && solidHit.solid.ref.hurt) {
-          solidHit.solid.ref.hurt(tickDmg, {
+        if (Math.random() < 0.25 && fx.decal && !(wall.solid && wall.solid.ref)) {
+          fx.decal('scorch', endX, endY, endZ, wall.nx, wall.ny, wall.nz, 0.18, null);
+        }
+        if (wall.solid && wall.solid.ref && wall.solid.ref.hurt) {
+          wall.solid.ref.hurt(tickDmg, {
             owner: player,
+            quiet: true,
             x: endX,
             y: endY,
             z: endZ,
@@ -1046,10 +1638,15 @@ class Arsenal {
         }
       }
     }
+    if (this.cb.volley) this.cb.volley(false);
     fx.flash(muzzle.x, muzzle.y, muzzle.z, weapon.tracer, 2.2, 8, 0.1);
-    player.kick(weapon.recoil[0], (Math.random() - 0.5) * weapon.recoil[1]);
-    view.kickV += 0.4;
-    view.twistV += (Math.random() - 0.5) * 40;
+    this._recoilShot(weapon, 1);
+    this.sinceShot = 0;
+    const kick = weapon.kick;
+    this.kick.z.x = Math.min(kick[0] * 3, this.kick.z.x + kick[0]);
+    this.kick.r.x += (Math.random() - 0.5) * kick[2] * 2;
+    if (Math.random() < 0.4) player.viewPunch(weapon.punch[0], (Math.random() - 0.5) * weapon.punch[1] * 2, (Math.random() - 0.5) * weapon.punch[2] * 2);
+    this.fx.shake(weapon.shake);
     this.mobs.hear(player.pos.x, player.pos.z, 25);
     if (this.cb.shot) {
       this.cb.shot(weapon, 0, target ? 1 : 0, 0, true);
@@ -1058,17 +1655,20 @@ class Arsenal {
   _melee() {
     let player = this.player,
       melee = PLAYER.melee,
-      eye = player.eyePos(tmpVecA),
+      eye = player.eyePos(new pc.Vec3()),
       aim = player.aim(new pc.Vec3()),
       landed = false;
-    for (const mob of this.mobs.list) {
+    if (this.cb.volley) this.cb.volley(true);
+    // A copy: a kill removes the beast from the live list (P24).
+    for (const mob of this.mobs.list.slice()) {
       if (!mob.alive) continue;
-      const centre = this.mobs.centre(mob, tmpVecRight),
+      const centre = this.mobs.centre(mob, tmpRight),
         dx = centre.x - eye.x,
         dy = centre.y - eye.y,
         dz = centre.z - eye.z,
         dist = Math.hypot(dx, dy, dz);
       if (dist - mob.r > melee.range || (dx * aim.x + dy * aim.y + dz * aim.z) / dist < melee.arc) continue;
+      if (!this.level.solids.sees(eye.x, eye.y, eye.z, centre.x, centre.y, centre.z)) continue;
       const result = this.mobs.damage(mob, melee.dmg * player.stats.dmg, {
         zone: 'body',
         owner: player,
@@ -1091,15 +1691,17 @@ class Arsenal {
       }
       landed = true;
     }
+    if (this.cb.volley) this.cb.volley(false);
     const solidHit = this.level.solids.ray(eye.x, eye.y, eye.z, aim.x, aim.y, aim.z, melee.range, 'shot');
     if (solidHit && solidHit.solid) {
-      this.fx.impact(solidHit.solid.surf || 'wood', solidHit.x, solidHit.y, solidHit.z, solidHit.nx, solidHit.ny, solidHit.nz, 1.2);
-      if (solidHit.solid.ref && solidHit.solid.ref.hurt) {
-        solidHit.solid.ref.hurt(melee.dmg, {
+      const hit = { ...solidHit };
+      this.fx.impact(hit.solid.surf || 'wood', hit.x, hit.y, hit.z, hit.nx, hit.ny, hit.nz, 1.2);
+      if (hit.solid.ref && hit.solid.ref.hurt) {
+        hit.solid.ref.hurt(melee.dmg, {
           owner: player,
-          x: solidHit.x,
-          y: solidHit.y,
-          z: solidHit.z,
+          x: hit.x,
+          y: hit.y,
+          z: hit.z,
           weapon: 'melee',
         });
       }
@@ -1107,9 +1709,10 @@ class Arsenal {
     }
     if (landed) {
       this.fx.shake(0.22);
-    }
-    if (this.cb.sfx) {
-      this.cb.sfx(landed ? 'melee_hit' : 'melee');
+      player.viewPunch(-1.5, 0, 2);
+      if (this.cb.sfx) {
+        this.cb.sfx('melee_hit');
+      }
     }
   }
   _throw() {
@@ -1120,12 +1723,12 @@ class Arsenal {
     if (!this.free) {
       this.nades--;
     }
-    tmpVecA.set(-0.25, -0.1, 0);
-    this.engine.camera.getWorldTransform().transformVector(tmpVecA, tmpVecA);
+    tmpA.set(-0.25, -0.1, 0);
+    this.engine.camera.getWorldTransform().transformVector(tmpA, tmpA);
     this.shots.fire({
-      x: eye.x + tmpVecA.x + aim.x * 0.5,
-      y: eye.y + tmpVecA.y + aim.y * 0.5,
-      z: eye.z + tmpVecA.z + aim.z * 0.5,
+      x: eye.x + tmpA.x + aim.x * 0.5,
+      y: eye.y + tmpA.y + aim.y * 0.5,
+      z: eye.z + tmpA.z + aim.z * 0.5,
       vx: aim.x * nade.speed + player.vel.x * 0.5,
       vy: aim.y * nade.speed + 4.2,
       vz: aim.z * nade.speed + player.vel.z * 0.5,
@@ -1145,112 +1748,151 @@ class Arsenal {
       this.cb.throw();
     }
   }
+  // ---- casings
+  _ejectCasing(view, kind, k = 1) {
+    if (!this.engine.app) return;
+    const pos = view.eject(tmpA),
+      camera = this.engine.camera.getWorldTransform(),
+      player = this.player;
+    // Out to the right, up and a little back, in camera space; plus the player's own velocity.
+    tmpRight.set(0.75 + Math.random() * 0.5, 1.5 + Math.random() * 0.5, 0.2 + Math.random() * 0.3).mulScalar(k);
+    camera.transformVector(tmpRight, tmpRight);
+    tmpRight.x += player.vel.x;
+    tmpRight.y += player.vel.y;
+    tmpRight.z += player.vel.z;
+    this.casings.eject(kind, pos, tmpRight);
+  }
+  // Spent rounds leave at the reload's eject key frame: brass from the revolver's cylinder, red shells from the
+  // shotgun, the jar's casing from the launcher (P27).
+  _ejectSpent(view, weapon, count) {
+    const kind = weapon.id === 'shotgun' ? 'shell' : weapon.id === 'launcher' ? 'jar' : 'brass';
+    // They tinkle when they land (FxSystem.onTink).
+    for (let i = 0; i < Math.min(count, 6); i++) {
+      this._ejectCasing(view, kind, 0.35 + Math.random() * 0.3);
+    }
+  }
+  // ---- the first-person gun: every motion is computed from state and springs here
   _animate(dt, weapon, view) {
     const player = this.player,
       input = this.input,
-      sway = this.sway,
       parts = view.parts,
       rest = view.rest,
-      fovK = Math.tan(player.fovBase * 0.5 * DEG2RAD4) / Math.tan(VIEW.gunFov * 0.5 * DEG2RAD4);
+      fovK = Math.tan(player.fovBase * 0.5 * DEG2RAD) / Math.tan(VIEW.gunFov * 0.5 * DEG2RAD),
+      kickSpring = GUN.kickSpring,
+      partSpring = GUN.partSpring;
     if (fovK !== this._K) {
       this._K = fovK;
       this.viewRoot.setLocalScale(fovK, fovK, 1);
     }
-    const spring = (value, vel, stiffness, damping) => {
-      vel += (-value * stiffness - vel * damping) * dt;
-      return [value + vel * dt, vel];
-    };
-    [view.kick, view.kickV] = spring(view.kick, view.kickV, 210, 19);
-    [view.climb, view.climbV] = spring(view.climb, view.climbV, 150, 15);
-    [view.twist, view.twistV] = spring(view.twist, view.twistV, 170, 14);
+    const kick = this.kick;
+    springStep(kick.z, kickSpring[0], kickSpring[1], dt);
+    springStep(kick.p, kickSpring[0] * 0.85, kickSpring[1], dt);
+    springStep(kick.r, kickSpring[0] * 0.75, kickSpring[1] * 0.9, dt);
+    springStep(kick.y, kickSpring[0] * 0.75, kickSpring[1], dt);
+    // Mouse sway: the gun lags the turn (degrees of yaw/pitch), by the turn rate in px/s, not by pixels per frame.
     const canLook = input.live && !player.frozen,
-      lookX = canLook ? clamp(input.dx, -60, 60) : 0,
-      lookY = canLook ? clamp(input.dy, -60, 60) : 0;
-    sway.vx += (-lookX * 0.9 - sway.x * 90 - sway.vx * 13) * dt;
-    sway.vy += (-lookY * 0.9 - sway.y * 90 - sway.vy * 13) * dt;
-    sway.x += sway.vx * dt;
-    sway.y += sway.vy * dt;
+      rate = dt > 1e-4 ? 1 / dt : 60,
+      [swayK, swayMax] = GUN.sway,
+      swayTX = canLook ? clamp(input.dx * rate * swayK, -swayMax, swayMax) : 0,
+      swayTY = canLook ? clamp(input.dy * rate * swayK, -swayMax, swayMax) : 0,
+      sway = this.sway;
+    sway.x.x -= swayTX;
+    sway.y.x -= swayTY;
+    springStep(sway.x, GUN.swaySpring[0], GUN.swaySpring[1], dt);
+    springStep(sway.y, GUN.swaySpring[0], GUN.swaySpring[1], dt);
+    sway.x.x += swayTX;
+    sway.y.x += swayTY;
     const hipK = 1 - this.ads * 0.88,
-      _ = player.bob * hipK,
+      bobW = player.bob * hipK,
       bobPhase = player.bobT;
-    this.idle += dt;
     let hip = weapon.hip || VIEW.hip,
       x = lerp(hip[0], view.adsPos.x, this.ads),
       posY = lerp(hip[1], view.adsPos.y, this.ads),
       posZ = lerp(hip[2], view.adsPos.z, this.ads),
-      y = 0,
+      pitch = 0,
       yaw = 0,
       roll = 0;
-    x += Math.cos(bobPhase) * 0.012 * _ + sway.x * 9e-4 * hipK;
+    x += Math.cos(bobPhase) * 0.014 * bobW - sway.x.x * 0.003 * hipK;
     posY +=
-      Math.sin(bobPhase * 2) * 0.01 * _ +
-      Math.sin(this.idle * 1.3) * 25e-4 * hipK -
-      sway.y * 7e-4 * hipK +
-      player.dip * 0.012 -
-      (player.onGround ? 0 : clamp(player.vel.y * 4e-3, -0.03, 0.03));
-    yaw += sway.x * 0.05 * hipK;
-    y += sway.y * 0.04 * hipK;
-    roll += sway.x * 0.07 * hipK - player.roll * 0.8;
-    posZ += view.kick * 0.9;
-    y += view.climb * lerp(1, 0.45, this.ads);
-    roll += view.twist * 0.08;
-    posY += view.kick * 0.12;
-    const run = (this._run = lerp(this._run || 0, player.sprinting && this.state === 'ready' ? 1 : 0, Math.min(1, dt * 9)));
-    x -= run * 0.07;
-    posY -= run * 0.05;
-    yaw += run * 32;
-    y -= run * 6;
-    roll += run * 10;
+      Math.sin(bobPhase * 2) * 0.012 * bobW +
+      Math.sin(this.idle * 1.3) * 25e-4 * hipK +
+      sway.y.x * 0.003 * hipK +
+      player.dip * 0.02 -
+      (player.onGround ? 0 : clamp(player.vel.y * 6e-3, -0.04, 0.04));
+    yaw += sway.x.x * lerp(1, 0.25, this.ads);
+    pitch += sway.y.x * lerp(1, 0.25, this.ads);
+    roll -= sway.x.x * 0.8 * hipK + player.roll * 0.8;
+    // Kick: back, up, a roll and a twitch sideways, all at full size on the shot frame.
+    posZ += kick.z.x;
+    posY += kick.z.x * 0.18;
+    pitch += kick.p.x * lerp(1, 0.4, this.ads);
+    roll += kick.r.x;
+    yaw += kick.y.x;
+    // Sprint pose: lowered and turned in; the gun has to come back up before it can fire.
+    const sprintPose = GUN.sprint,
+      run = (this._run = approach(this._run || 0, player.sprinting && this.state === 'ready' ? 1 : 0, GUN.sprintBlend, dt));
+    x += run * sprintPose[0];
+    posY += run * sprintPose[1];
+    yaw += run * sprintPose[2];
+    pitch += run * sprintPose[3];
+    roll += run * sprintPose[4];
     if (player.sliding > 0) {
       roll -= 14;
     }
     let magK = 0,
       breakK = 0,
       armK = 0;
+    const handling = weapon.handling;
     if (this.state === 'draw') {
-      const drop = 1 - easeOutBack(clamp(this.t / 0.26, 0, 1));
-      posY -= drop * 0.32;
-      y -= drop * 40;
+      const k = clamp(this.t / handling[0], 0, 1),
+        drop = 1 - easeOutBack(k);
+      posY -= drop * 0.42;
+      pitch -= drop * 55;
+      roll += drop * 24;
+      x += drop * 0.06;
     } else if (this.state === 'holster') {
-      const k = clamp(this.t / 0.13, 0, 1);
-      posY -= k * k * 0.32;
-      y -= k * 30;
+      const k = clamp(this.t / handling[1], 0, 1);
+      posY -= k * k * 0.45;
+      pitch -= k * 45;
+      roll += k * 20;
     } else if (this.state === 'reload') {
       const k = clamp(this.t / this.reloadT, 0, 1),
-        swing = Math.sin(Math.min(1, k * 1.15) * Math.PI);
-      posY -= swing * 0.07;
-      y += swing * 22;
-      roll += swing * 24;
-      yaw -= swing * 12;
-      if (parts.break) {
-        breakK = k < 0.18 ? k / 0.18 : k > 0.8 ? (1 - k) / 0.2 : 1;
-        if (this._lastK < 0.3 && k >= 0.3) {
-          this._ejectShells(view, 2);
-        }
+        style = this._reloadStyle,
+        swing = bump(k, 0, 0.12, 0.85, 1);
+      if (style === 'mag') {
+        // Tilt the gun to show the magazine well, push it up when the new one seats.
+        magK = k < 0.14 ? 0 : k < 0.26 ? smoothstep(0.14, 0.26, k) * 1.6 : k < 0.44 ? 1.6 : k < 0.6 ? 1.6 - smoothstep(0.44, 0.6, k) * 1.6 : 0;
+        armK = clamp(magK, 0, 1.3);
+        const seat = bump(k, 0.56, 0.6, 0.6, 0.68);
+        posY -= swing * 0.05 - seat * 0.025;
+        pitch += swing * 10 + seat * 3;
+        roll += swing * 24;
+        yaw -= swing * 10;
+      } else if (style === 'cylinder') {
+        roll -= swing * 38;
+        pitch += swing * 16;
+        posY -= swing * 0.03;
+        x -= swing * 0.05;
+        if (k > 0.2 && k < 0.72) view.spinTo += 300 * dt;
+        const flick = bump(k, 0.7, 0.74, 0.74, 0.8);
+        roll += flick * 20;
       } else {
-        if (parts.mag) {
-          magK = k < 0.22 ? k / 0.22 : k < 0.5 ? 1 : k < 0.68 ? 1 - (k - 0.5) / 0.18 : 0;
-          armK = magK;
-        } else {
-          if (weapon.id === 'revolver') {
-            view.spinTo += 900 * dt * (k < 0.7 ? 1 : 0);
-            if (this._lastK < 0.25 && k >= 0.25) {
-              this._ejectShells(view, 6);
-            }
-          }
-        }
+        breakK = bump(k, 0.08, 0.18, 0.74, 0.82);
+        armK = breakK * 0.4;
+        const eject = bump(k, 0.18, 0.22, 0.22, 0.3),
+          close = bump(k, 0.78, 0.8, 0.8, 0.88);
+        posY -= swing * 0.06;
+        pitch += swing * 14 + eject * 12 - close * 6;
+        roll += swing * 16;
+        yaw -= swing * 8;
       }
-      if (k > 0.82 && k < 0.95) {
-        view.slideT = Math.max(view.slideT, 0.9);
-      }
-      this._lastK = k;
     } else if (this.state === 'melee') {
       const k = clamp(this.t / PLAYER.melee.time, 0, 1),
         swing = Math.sin(Math.min(1, k * 2.4) * Math.PI);
       posZ -= swing * 0.34;
       x -= swing * 0.16;
       roll += swing * 62;
-      y -= swing * 14;
+      pitch -= swing * 14;
       yaw += swing * 24;
     } else if (this.state === 'throw') {
       const k = clamp(this.t / 0.5, 0, 1),
@@ -1262,28 +1904,46 @@ class Arsenal {
       const k = clamp(this.t / PLAYER.medkit.time, 0, 1),
         swing = Math.sin(k * Math.PI);
       posY -= swing * 0.36;
-      y -= swing * 30;
+      pitch -= swing * 30;
     }
     view.holder.setLocalPosition(x, posY, posZ);
-    view.holder.setLocalEulerAngles(y, yaw, roll);
-    const scoped = weapon.scope && this.ads > 0.92;
+    view.holder.setLocalEulerAngles(pitch, yaw, roll);
+    const scoped = !!weapon.scope && this.ads > 0.92;
     this.scoped = scoped;
     view.gun.enabled = !scoped;
-    view.slideT = Math.max(0, view.slideT - dt * 14);
+    // Parts: slide / bolt / hammer snap back on the shot and spring home; cylinder steps; bolt-action cycle.
+    springStep(view.slide, partSpring[0], partSpring[1], dt);
     if (parts.slide) {
-      parts.slide.setLocalPosition(rest.slide.p.x, rest.slide.p.y, rest.slide.p.z - partTravel(weapon.id, 'slide') * view.slideT);
+      parts.slide.setLocalPosition(rest.slide.p.x, rest.slide.p.y, rest.slide.p.z - partTravel(weapon.id, 'slide') * clamp(view.slide.x, -0.2, 1.2));
     }
-    view.pumpT = Math.max(0, view.pumpT - dt * 2.2);
+    if (view.boltT < 1) {
+      const before = view.boltT;
+      view.boltT = Math.min(1, view.boltT + dt / 0.62);
+      if (before < 0.42 && view.boltT >= 0.42) {
+        // The spent case leaves at the bolt pull, not at the shot.
+        if (view.boltCase) {
+          view.boltCase = false;
+          this._ejectCasing(view, 'brass', 0.8);
+        }
+        if (this.cb.key) this.cb.key('bolt_back', weapon.id);
+      }
+      if (before < 0.76 && view.boltT >= 0.76 && this.cb.key) {
+        this.cb.key('bolt_fwd', weapon.id);
+      }
+    }
     if (parts.pump) {
-      const pump = view.pumpT > 0 ? Math.sin(clamp(1 - view.pumpT, 0, 1) * Math.PI) : 0;
-      parts.pump.setLocalPosition(rest.pump.p.x, rest.pump.p.y, rest.pump.p.z - partTravel(weapon.id, 'pump') * pump);
+      const bolt = bump(view.boltT, 0.28, 0.42, 0.6, 0.76);
+      parts.pump.setLocalPosition(rest.pump.p.x, rest.pump.p.y, rest.pump.p.z - partTravel(weapon.id, 'pump') * bolt);
+      parts.pump.setLocalEulerAngles(rest.pump.r.x, rest.pump.r.y, rest.pump.r.z + bump(view.boltT, 0.18, 0.28, 0.76, 0.86) * 60);
     }
-    view.spinA = lerp(view.spinA, view.spinTo, Math.min(1, dt * 22));
+    view.spinA = approach(view.spinA, view.spinTo, 28, dt);
     if (parts.spin) {
       parts.spin.setLocalEulerAngles(rest.spin.r.x, rest.spin.r.y, rest.spin.r.z + view.spinA);
     }
     if (parts.mag) {
-      parts.mag.setLocalPosition(rest.mag.p.x, rest.mag.p.y - partTravel(weapon.id, 'mag') * magK, rest.mag.p.z);
+      parts.mag.setLocalPosition(rest.mag.p.x, rest.mag.p.y - partTravel(weapon.id, 'mag') * magK, rest.mag.p.z + magK * 0.02);
+      const hide = magK > 1.25;
+      if (parts.mag.enabled === hide) parts.mag.enabled = !hide;
     }
     if (parts.break) {
       parts.break.setLocalEulerAngles(rest.break.r.x + partTravel(weapon.id, 'break') * breakK, rest.break.r.y, rest.break.r.z);
@@ -1308,30 +1968,21 @@ class Arsenal {
         }
       }
     }
+    // Muzzle flash: at least GUN.flashFrames rendered frames, the first one full size.
     view.flashT -= dt;
-    const flashOn = view.flashT > 0 && !scoped;
+    const flashOn = (view.flashT > 0 || view.flashN > 0) && !scoped;
     if (view.flash.enabled !== flashOn) {
       view.flash.enabled = flashOn;
     }
     if (flashOn) {
-      const scale =
-        (0.75 + Math.random() * 0.6) *
-        (weapon.pellets > 1 ? 1.7 : weapon.id === 'rifle' || weapon.id === 'launcher' ? 1.45 : weapon.id === 'nailer' ? 0.8 : 1);
+      const firstFrame = view.flashN >= GUN.flashFrames,
+        base = weapon.pellets > 1 ? 1.75 : weapon.id === 'rifle' ? 1.5 : weapon.id === 'launcher' ? 1.3 : weapon.id === 'nailer' ? 0.8 : weapon.kind === 'bullet' ? 1.1 : 0.9,
+        scale = base * (0.85 + Math.random() * 0.35) * (firstFrame ? 1 : 0.62);
       view.flash.setLocalScale(scale, scale, scale);
       view.flash.setLocalEulerAngles(0, 0, Math.random() * 360);
+      view.flashTongue.setLocalScale(1, 1, 0.7 + Math.random() * 0.7);
     }
-  }
-  _ejectShells(view, count) {
-    const pos = view.eject(tmpVecRight);
-    this.fx.burst('shell', pos.x, pos.y, pos.z, count, count === 2 ? 1.6 : 1, {
-      dir: [0, 1, 0],
-      angle: 50,
-      speed: 0.6,
-      colors: count === 2 ? ['#c8321c', '#a02818', '#d8a83a'] : void 0,
-    });
-    if (this.cb.sfx) {
-      this.cb.sfx('shell');
-    }
+    view.flashN = Math.max(0, view.flashN - 1);
   }
 }
-export { weaponStats, Arsenal };
+export { weaponStats, Arsenal, springStep, patternStep, pelletSlot };

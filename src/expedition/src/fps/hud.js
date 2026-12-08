@@ -28,6 +28,12 @@ if (typeof document < 'u') {
 }
 var keyCap = (action) => `<span class="f-key">${KEY_LABELS[action] || action}</span>`;
 var DEG = Math.PI / 180;
+// Hit markers: one shape and colour per kind; a stronger kind is never overwritten by a weaker one landing in the
+// same moment (pellets, pierce, blasts). Driven from script, so it still shows when the OS asks for reduced motion.
+var MARKER_KIND = { '': 'body', body: 'body', hit: 'body', crit: 'head', head: 'head', weak: 'head', armor: 'armor', kill: 'kill' };
+var MARKER_RANK = { body: 0, armor: 1, head: 2, kill: 3 };
+var MARKER_TIME = { body: 0.16, armor: 0.2, head: 0.24, kill: 0.46 };
+var NUMBER_RANK = { '': 0, armor: 1, crit: 2, kill: 3 };
 class Hud {
   constructor(game) {
     this.g = game;
@@ -36,7 +42,7 @@ class Hud {
     root.className = 'f-hud';
     root.innerHTML = `
       <div id="f-pain" class="f-keep"></div><div id="f-scope"></div><div id="f-marks"></div><div id="f-nums"></div><div id="f-arcs"></div>
-      <div id="f-cross"><i></i><i></i><i></i><i></i><i></i></div><div id="f-hitm"><i></i><i></i><i></i><i></i></div>
+      <div id="f-cross"><i></i><i></i><i></i><i></i><i></i><u></u></div><div id="f-hitm"><i></i><i></i><i></i><i></i><b></b></div>
       <div id="f-tgt" class="hide"><span></span><div class="f-bar"><i></i></div></div>
       <div id="f-combo" class="hide"><b></b><small>streak</small><div class="f-bar"><i></i></div></div>
       <div id="f-squad"></div>
@@ -133,10 +139,15 @@ class Hud {
         dom.scope.classList.toggle('on', on);
         dom.cross.classList.toggle('gone', on);
       });
-      this._set('lines', arsenal.ads > 0.6 && !weapon.pellets && weapon.kind !== 'beam', (hide) =>
+      this._set('lines', arsenal.ads > 0.6 && !(weapon.pellets > 1) && weapon.kind !== 'beam', (hide) =>
         dom.cross.classList.toggle('hide-lines', hide),
       );
+      // A shotgun's cone reads better as a ring than as four far-apart ticks.
+      this._set('ring', weapon.pellets > 1, (on) => dom.cross.classList.toggle('ring', on));
+      const onTarget = !!this.tgtMob && this.tgtMob.alive && this.tgtT > 1.05;
+      this._set('ontgt', onTarget, (on) => dom.cross.classList.toggle('on', on));
     }
+    this._hitm(dt);
     const stats = player.stats,
       hp = Math.max(0, Math.ceil(player.hp));
     this._set('hp', hp, (value) => {
@@ -469,28 +480,86 @@ class Hud {
       });
     }
   }
+  // kind: 'body' ('' or 'hit'), 'head' ('crit'), 'armor', 'kill'.
   hitmarker(kind = '') {
-    const el = this.d.hitm;
-    el.className = kind;
-    el.offsetWidth;
-    el.className = kind + ' go';
+    kind = MARKER_KIND[kind] || 'body';
+    const cur = this.hm;
+    if (cur && cur.t < 0.05 && MARKER_RANK[cur.kind] > MARKER_RANK[kind]) return;
+    this.hm = { kind, t: 0, dur: MARKER_TIME[kind] };
+    if (this.d.hitm.className !== kind) this.d.hitm.className = kind;
   }
-  number(x, y, z, value, kind = '') {
+  _hitm(dt) {
+    const hm = this.hm,
+      el = this.d.hitm;
+    if (!hm) return;
+    hm.t += dt;
+    const k = hm.t / hm.dur;
+    if (k >= 1) {
+      this.hm = null;
+      el.style.opacity = '0';
+      return;
+    }
+    // Pops out on the hit frame and snaps in; a kill starts larger, holds, then fades.
+    const kill = hm.kind === 'kill',
+      snap = Math.min(1, hm.t / (kill ? 0.09 : 0.06)),
+      from = kill ? 1.9 : hm.kind === 'head' ? 1.55 : 1.35,
+      to = kill ? 1.1 : 1,
+      scale = from + (to - from) * (1 - (1 - snap) * (1 - snap)),
+      hold = kill ? 0.6 : 0.45;
+    el.style.transform = `scale(${scale.toFixed(3)})`;
+    el.style.opacity = k < hold ? '1' : (1 - (k - hold) / (1 - hold)).toFixed(3);
+  }
+  // Floating damage. Hits on the same target (key) or the same spot within 0.45 s grow one number instead of
+  // stacking new ones: one number per beast per burst.
+  number(x, y, z, value, kind = '', key = null) {
+    for (const num of this.nums) {
+      if (num.t > 0.45) continue;
+      const same = key ? num.key === key : !num.key && Math.hypot(num.x0 - x, num.y0 - y, num.z0 - z) < 0.8;
+      if (!same) continue;
+      num.v += value;
+      num.e.textContent = Math.round(num.v);
+      // Re-anchor on the latest hit (a beast moves while it is sprayed) and rise again, so a long burst never
+      // lets the number fall through the ground.
+      const rise = clamp(num.y - num.y0, 0.2, 0.7);
+      num.x += x - num.x0;
+      num.z += z - num.z0;
+      num.x0 = x;
+      num.y0 = y;
+      num.z0 = z;
+      num.y = y + rise;
+      num.vy = Math.max(num.vy, 0.9);
+      if ((NUMBER_RANK[kind] || 0) > (NUMBER_RANK[num.kind] || 0)) {
+        num.kind = kind;
+        num.e.className = 'f-dn ' + kind;
+      }
+      num.pop = 0;
+      num.t = Math.min(num.t, 0.15);
+      num.life = kind === 'kill' ? 1.1 : num.life;
+      return;
+    }
     let el = this.numPool.pop();
     if (!el) {
       el = document.createElement('div');
       this.d.nums.appendChild(el);
     }
     el.className = 'f-dn ' + kind;
-    el.textContent = value;
+    el.textContent = Math.round(value);
     el.style.display = '';
     this.nums.push({
       e: el,
-      x: x + (Math.random() - 0.5) * 0.5,
+      key: key,
+      kind: kind,
+      v: value,
+      x0: x,
+      y0: y,
+      z0: z,
+      x: x + (Math.random() - 0.5) * 0.3,
       y: y + 0.2,
-      z: z + (Math.random() - 0.5) * 0.5,
+      z: z + (Math.random() - 0.5) * 0.3,
       t: 0,
-      vy: 1.6 + Math.random() * 0.6,
+      pop: 0,
+      life: kind === 'kill' ? 1.1 : 0.8,
+      vy: 1.4 + Math.random() * 0.5,
       vx: (Math.random() - 0.5) * 0.8,
     });
     if (this.nums.length > 26) {
@@ -504,18 +573,20 @@ class Hud {
     for (let i = this.nums.length - 1; i >= 0; i--) {
       const num = this.nums[i];
       num.t += dt;
-      num.y += num.vy * dt;
+      num.pop += dt;
       num.vy -= 2.2 * dt;
-      const scr = num.t < 0.8 ? engine.toScreen(num.x, num.y, num.z) : null;
+      num.y = Math.max(num.y0, num.y + num.vy * dt);
+      const scr = num.t < num.life ? engine.toScreen(num.x, num.y, num.z) : null;
       if (!scr) {
         num.e.style.display = 'none';
         this.numPool.push(num.e);
         this.nums.splice(i, 1);
         continue;
       }
-      const scale = num.t < 0.08 ? 1.5 - num.t * 6 : 1;
+      const scale = num.pop < 0.08 ? 1.6 - (num.pop / 0.08) * 0.6 : 1,
+        fadeFrom = num.life - 0.25;
       num.e.style.transform = `translate(${Math.round(scr.x + num.vx * num.t * 30)}px, ${Math.round(scr.y)}px) translate(-50%, -50%) scale(${scale.toFixed(2)})`;
-      num.e.style.opacity = num.t > 0.55 ? String(Math.max(0, 1 - (num.t - 0.55) / 0.25)) : '1';
+      num.e.style.opacity = num.t > fadeFrom ? String(Math.max(0, 1 - (num.t - fadeFrom) / 0.25)) : '1';
     }
   }
   hurt(angle, onShield) {

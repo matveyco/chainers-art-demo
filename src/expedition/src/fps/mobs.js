@@ -1010,7 +1010,11 @@ class Mobs {
     }
     const killed = mob.hp <= 0;
     if (!opts.dot) {
-      this._flash(mob, zone === 'armor' ? '#9fd0ee' : crit ? '#ffd75a' : '#fff3c4', crit ? 0.1 : 0.06);
+      // At most one hit flash every 0.16 s, so a sprayed beast stays readable instead of staying white.
+      if (killed || !(this.time - mob.flashAt < 0.16)) {
+        mob.flashAt = this.time;
+        this._flash(mob, zone === 'armor' ? '#9fd0ee' : crit ? '#ffd75a' : '#fff3c4', crit ? 0.1 : 0.06);
+      }
       if (opts.x !== void 0 && zone !== 'armor' && !killed) {
         this._spill(mob, opts.x, opts.y, opts.z, crit ? 5 : 3, opts.dx || 0, opts.dz || 0, 0.7);
       }

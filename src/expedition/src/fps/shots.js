@@ -103,12 +103,15 @@ class Projectiles {
     }
     this.list.length = 0;
   }
-  update(dt) {
+  // dt is real time. The player's own bolts and jars keep it; everything else runs on the hit-stop clock.
+  update(realDt) {
+    const worldK = this.fx && this.fx.worldScale !== void 0 ? this.fx.worldScale : 1;
     const level = this.level,
       list = this.list;
     for (let i = list.length - 1; i >= 0; i--) {
       const shot = list[i],
-        style = SHOT_LOOKS[shot.look] || SHOT_LOOKS.bolt;
+        style = SHOT_LOOKS[shot.look] || SHOT_LOOKS.bolt,
+        dt = shot.owner === 'player' ? realDt : realDt * worldK;
       shot.t += dt;
       if (shot.homing && this.mobs) {
         const target = this.mobs.nearest(shot.x, shot.z, 26, (mob) => mob.alive);
