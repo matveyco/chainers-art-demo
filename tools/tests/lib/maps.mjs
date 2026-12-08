@@ -13,9 +13,20 @@ export function makeTerrain(game) {
   return terrain;
 }
 
-// Props shaped like the shipped ones (see exp-collision-player.md section 8), placed the way the
-// shipped level does it: y0 = ground at the centre - 0.5, flat top, walkable below 2.4 / 3.2 m.
-export function scatterProps(solids, heightAt, seed, count = 1500, radius = 99) {
+// Props shaped like the shipped ones (see exp-collision-player.md section 8): flat top at the
+// ground under the centre + height, walkable below 2.4 / 3.2 m. The bottom y0 is 0.5 m under the
+// lowest ground below the footprint (as Level._solidFor does now), or with `centreY0` under the
+// ground at the centre (as the shipped level did, which leaves gaps under props on slopes).
+export function scatterProps(solids, heightAt, seed, count = 1500, radius = 99, centreY0 = false) {
+  const bottom = (x, z, reach, ground) => {
+    if (centreY0) return ground - 0.5;
+    let low = ground;
+    for (let k = 0; k < 8; k++) {
+      const a = (k / 8) * Math.PI * 2;
+      low = Math.min(low, heightAt(x + Math.sin(a) * reach, z + Math.cos(a) * reach));
+    }
+    return low - 0.5;
+  };
   const rand = rng(seed);
   for (let i = 0; i < count; i++) {
     const a = rand() * Math.PI * 2,
@@ -29,7 +40,7 @@ export function scatterProps(solids, heightAt, seed, count = 1500, radius = 99) 
       const tree = rand() < 0.5,
         r = tree ? 0.4 + rand() * 0.4 : 0.15 + rand() * 0.5,
         h = tree ? 7 + rand() * 2 : 0.35 + rand() * 2;
-      solids.add({ kind: 'cyl', x, z, r, y0: ground - 0.5, y1: ground + h, walk: h < 2.4 });
+      solids.add({ kind: 'cyl', x, z, r, y0: bottom(x, z, r, ground), y1: ground + h, walk: h < 2.4 });
     } else {
       // rocks, crates, covers, walls, fences
       const yaw = rand() * Math.PI * 2,
@@ -45,7 +56,7 @@ export function scatterProps(solids, heightAt, seed, count = 1500, radius = 99) 
         hz,
         c: Math.cos(yaw),
         s: -Math.sin(yaw),
-        y0: ground - 0.5,
+        y0: bottom(x, z, Math.hypot(hx, hz), ground),
         y1: ground + top,
         walk: top < 3.2,
       });

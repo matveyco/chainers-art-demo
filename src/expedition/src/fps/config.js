@@ -18,18 +18,40 @@ var PLAYER = {
   shieldRate: 14,
   radius: 0.38,
   height: 1.8,
+  // the one step threshold, shared by the floor test and the push-out (on the ground / in the air)
   step: 0.5,
+  airStep: 0.3,
+  // target speeds (m/s). Sprint is reached now; fast hunters (wolves 8.4, blight wolves 8.8)
+  // still close in on a sprinting player, heavies (boars, bears 5.4-5.6) only on a walking one.
   walk: 5.4,
-  sprint: 8.6,
+  sprint: 7.8,
   crouch: 2.8,
   ads: 3.4,
-  accel: 62,
+  // ground: Source-style, speed gained per second = accel x target speed; full walk speed in ~0.3 s
+  accel: 7.5,
   airAccel: 16,
-  friction: 11,
+  friction: 6,
+  // below this speed friction acts as if moving at it, so stops are crisp
+  stopSpeed: 2,
   gravity: 23,
+  maxFall: 40,
   jump: 7.6,
   coyote: 0.12,
   jumpBuffer: 0.12,
+  // every landing pays this many seconds of ground friction (no free bunny hops)
+  landFriction: 0.025,
+  // after a fall landing faster than `from` m/s: up to `cut` slower for up to `time` s
+  landSlow: {
+    from: 9,
+    time: 0.35,
+    cut: 0.45,
+  },
+  // slope = rise over run; uphill above `from` is slower, above slopeMax you slide back down
+  slopeSlow: {
+    from: 0.25,
+    cut: 0.45,
+  },
+  slopeMax: 0.9,
   dash: {
     speed: 24,
     time: 0.17,
@@ -38,7 +60,10 @@ var PLAYER = {
     iframes: 0.22,
   },
   slide: {
-    speed: 12.5,
+    speed: 11,
+    // no slide, slide-jump or chain of them goes faster than this
+    max: 12.5,
+    jumpBoost: 1.06,
     time: 0.75,
     friction: 5.5,
     cooldown: 0.4,
