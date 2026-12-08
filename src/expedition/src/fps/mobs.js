@@ -86,6 +86,32 @@ var _tmpVec2 = new pc.Vec3();
 var _tmpMat = new pc.Mat4();
 var _tmpMat2 = new pc.Mat4();
 var _tmpQuat = new pc.Quat();
+var _tmpQuat2 = new pc.Quat();
+// Rearing on a body/torso pivot (degrees per unit of mob.rear): body lift, foreleg raise (X) and spread (Z),
+// forearm curl, head pitch back to the player, jaw, and the whole-model tilt that is left. The bear's values are
+// the art hand-off's checked slam pose (fmob_bear_rear_*).
+var REAR_POSE = {
+  default: { body: 36, tilt: 8 },
+  fmob_bear: { body: 55, legX: -30, legZ: 14, shin: -40, head: 45, jaw: 30, tilt: 6 },
+};
+// Shin fold while the foot is up, per model: front and hind factors on the lift (positive X swings the foot
+// back), or `counter` for many-legged walkers (the shin turns against its thigh). From each artist's rig notes.
+var SHIN_FOLD = {
+  default: { front: -1, hind: 1 },
+  fmob_wolf: { front: 1, hind: 0.6 },
+  fmob_boar: { front: 0.8, hind: -0.6 },
+  fmob_bear: { front: -0.6, hind: 0.8 },
+  fmob_golem: { front: 1, hind: 1 },
+  fmob_crab: { counter: 0.6 },
+  fmob_shardling: { counter: 0.6 },
+};
+// Sores that count only while the beast rears (mob.rear > 0.4): standing, the bear's belly sphere sits
+// inside its flank and would turn every side shot at belly height into a weak hit (art hand-off note 4).
+var WEAK_ON_REAR = { fmob_bear: ['belly'] };
+// The crab's claws-up bite wind-up: [X, Y] degrees per claw, and the jaw.
+var CLAWS_UP = {
+  fmob_crab: { l: [-55, 15], r: [-35, -50], jaw: 30 },
+};
 var nextMobId = 1;
 // The facing a state asks for this frame (one shared buffer, read right after _think's switch).
 var FACE = [0, 0];
@@ -302,6 +328,8 @@ function pointBoxDist(p, min, max) {
 class Mobs {
   constructor(engine, level, fx, shots) {
     this.engine = engine;
+    // scratch: this frame's leg angles of the beast being posed, by leg suffix (fl, fr, ml…)
+    this._legAngles = {};
     this.level = level;
     this.fx = fx;
     this.shots = shots;
@@ -475,6 +503,9 @@ class Mobs {
         slopeR: 0,
         air: 0,
         bristle: 0,
+        // Wind-up poses of the new art: the crab's claws up (bite), the toad's throat sac swelling (leap).
+        claws: 0,
+        swell: 0,
         flashT: 0,
         slowT: 0,
         burnT: 0,
@@ -527,6 +558,7 @@ class Mobs {
         quills: null,
         muzzle: null,
         body: null,
+        swell: null,
         headZone: null,
       },
       scale = mob.sc,
@@ -667,7 +699,11 @@ class Mobs {
         parts.quills = node;
         addVol(node, 'body');
       } else if (nodeName.startsWith('weak_')) {
+        // The toad's throat sac rides on its jaw and swells as the leap tell.
+        if (nodeName === 'weak_throat' && def.model === 'fmob_toad') parts.swell = node;
         const weakZone = makeZone(node, nodeName.slice(5), 'weak');
+        // A sore that only faces the player while the beast rears (the bear's belly in the slam wind-up).
+        if (weakZone && (WEAK_ON_REAR[def.model] || EMPTY).includes(weakZone.key)) weakZone.onRear = true;
         if (weakZone) {
           parts.weak.push(weakZone);
         }
@@ -933,7 +969,7 @@ class Mobs {
         }
       }
       for (const weak of parts.weak) {
-        if (!weak.alive) continue;
+        if (!weak.alive || (weak.onRear && mob.rear < 0.4)) continue;
         const cover = weak.cover && weak.cover.alive ? weak.cover : null;
         const inv = this._inv(weak);
         let t = rayVsLocalBox(inv, weak.min, weak.max, padLocal, ox, oy, oz, dirX, dirY, dirZ, bestT),
@@ -1150,7 +1186,7 @@ class Mobs {
       return;
     }
     mob.seq = null;
-    mob.rear = mob.crouch = mob.bristle = 0;
+    mob.rear = mob.crouch = mob.bristle = mob.claws = mob.swell = 0;
     mob.poise = 0;
     mob.staggerT = def.boss ? 0.6 : def.elite ? 0.45 : mob.mass < 1.5 ? 0.35 : 0.5;
     mob.staggerCd = mob.staggerT + (def.boss ? 6 : def.elite ? 2.2 : 1.1);
@@ -2195,6 +2231,8 @@ class Mobs {
       }
     } else if (atk.kind === 'leap') {
       mob.crouch = Math.min(1, prog * 1.6);
+      // The sac swells over the first 60 % and holds (art hand-off: scale 1 → 1.3).
+      mob.swell = Math.min(1, prog / 0.6);
       if (mob.ringT <= 0) {
         mob.ringT = 0.28;
         fx.ring(mob.aimX, this.level.heightAt(mob.aimX, mob.aimZ) + 0.08, mob.aimZ, atk.radius + 0.38, (atk.radius + 0.38) * 0.3, {
@@ -2206,8 +2244,11 @@ class Mobs {
     } else if (atk.kind === 'bite') {
       mob.crouch = Math.min(1, prog * 2) * 0.6;
       mob.jawA = Math.max(mob.jawA, prog);
+      mob.claws = Math.min(1, prog * 1.8);
     } else if (atk.kind === 'quill') {
       mob.bristle = Math.min(1, prog * 1.5);
+      // The fan rises and the front lifts a little (6.5 degrees): it sells the tell and bares the neck.
+      mob.rear = prog * 0.25;
       if (mob.ringT <= 0) {
         mob.ringT = 0.12;
         this._flash(mob, '#ffe9a8', 0.04);
@@ -2272,6 +2313,7 @@ class Mobs {
     mob.rear = 0;
     mob.crouch = 0;
     mob.bristle = 0;
+    mob.swell = 0;
     if (this.cb.sfx) {
       this.cb.sfx('strike_' + atk.kind, mob);
     }
@@ -2643,6 +2685,8 @@ class Mobs {
       mob.rear = lerp(mob.rear, 0, Math.min(1, dt * 9));
       mob.crouch = lerp(mob.crouch, 0, Math.min(1, dt * 9));
       mob.bristle = lerp(mob.bristle, 0, Math.min(1, dt * 5));
+      mob.claws = Math.max(0, mob.claws - dt * 3);
+      mob.swell = Math.max(0, mob.swell - dt * 8);
       mob.jawA = Math.max(0, mob.jawA - dt * 2.2);
     }
     // Lean with the ground under the body (pitch along it, roll across it).
@@ -2664,39 +2708,84 @@ class Mobs {
     const moveK = mob.moveK,
       gait = mob.gait,
       swing = (def.biped ? 22 : def.boss ? 20 : def.elite ? 24 : 34) * Math.min(1, moveK * 1.3),
-      hasBody = !!parts.body;
+      hasBody = !!parts.body,
+      rearPose = hasBody ? REAR_POSE[def.model] || REAR_POSE.default : null,
+      rear = mob.rear,
+      legAngles = this._legAngles;
     for (const leg of parts.legs) {
       let phase = TAU * (gait + leg.off),
-        legAng = swing * (Math.sin(phase) + 0.2 * Math.sin(2 * phase + 0.6));
-      if (mob.rear > 0 && (leg.n.name.endsWith('fl') || leg.n.name.endsWith('fr')) && !def.biped && !hasBody) {
-        legAng += -mob.rear * 38;
+        legAng = swing * (Math.sin(phase) + 0.2 * Math.sin(2 * phase + 0.6)),
+        spread = 0;
+      const front = leg.n.name.endsWith('fl') || leg.n.name.endsWith('fr');
+      if (rear > 0 && front && !def.biped) {
+        if (!rearPose) {
+          legAng += -rear * 38;
+        } else if (rearPose.legX) {
+          // Reared on the body pivot: the forelegs come up beside the head, spread outward.
+          legAng += rearPose.legX * rear;
+          spread = (leg.n.name.endsWith('fl') ? 1 : -1) * rearPose.legZ * rear;
+        }
       }
-      leg.n.setLocalEulerAngles(leg.rest.x + legAng, leg.rest.y, leg.rest.z);
+      legAngles[leg.n.name.slice(4)] = legAng;
+      leg.n.setLocalEulerAngles(leg.rest.x + legAng, leg.rest.y, leg.rest.z + spread);
     }
+    const fold = SHIN_FOLD[def.model] || SHIN_FOLD.default;
     for (const shin of parts.shins) {
-      // Knees fold on the swing forward; hocks the other way. Crouching bends both.
-      const lift = Math.max(0, Math.sin(TAU * (gait + shin.off) + 1.2)) * swing * 1.1 + mob.crouch * 22;
-      shin.n.setLocalEulerAngles(shin.rest.x + (shin.back ? lift : -lift), shin.rest.y, shin.rest.z);
+      const key = shin.n.name.slice(5);
+      let ang;
+      if (fold.counter) {
+        // Spider-like legs: the shin turns against its thigh so the foot stays under the knee.
+        ang = -fold.counter * (legAngles[key] || 0) + mob.crouch * 16;
+      } else {
+        // Knees fold while the foot is up; the sign and size per model follow each artist's rig notes
+        // (positive X swings the foot back). Crouching bends them too.
+        const lift = Math.max(0, Math.sin(TAU * (gait + shin.off) + 1.2)) * swing * 1.1 + mob.crouch * 22;
+        ang = lift * (shin.back ? fold.hind : fold.front);
+      }
+      if (rearPose && rearPose.shin && rear > 0 && !shin.back) {
+        ang += rearPose.shin * rear;
+      }
+      shin.n.setLocalEulerAngles(shin.rest.x + ang, shin.rest.y, shin.rest.z);
     }
+    const claws = CLAWS_UP[def.model];
     for (const arm of parts.arms) {
       let armAng = -swing * 0.7 * Math.sin(TAU * (gait + (arm.side > 0 ? 0.5 : 0)));
-      if (mob.rear > 0) {
-        armAng -= mob.rear * 150;
+      if (rear > 0) {
+        armAng -= rear * 150;
       }
       if (def.strafe && arm.side > 0) {
         armAng = -18 + Math.sin(clock * 2) * 4;
       }
+      if (claws && mob.claws > 0) {
+        // Claws up for the bite: raise about X first, then swing out about the parent's Y.
+        const pose = claws[arm.side > 0 ? 'l' : 'r'],
+          k = mob.claws * mob.claws * (3 - 2 * mob.claws);
+        _tmpQuat.setFromEulerAngles(arm.rest.x + lerp(armAng, pose[0], k), 0, 0);
+        _tmpQuat2.setFromEulerAngles(0, arm.rest.y + pose[1] * k, arm.rest.z);
+        arm.n.setLocalRotation(_tmpQuat2.mul(_tmpQuat));
+        continue;
+      }
       arm.n.setLocalEulerAngles(arm.rest.x + armAng, arm.rest.y, arm.rest.z);
+    }
+    if (claws && mob.claws > 0) {
+      mob.jawA = Math.max(mob.jawA, (mob.claws * claws.jaw) / 34);
     }
     if (hasBody) {
       // New models rear from a body pivot over the hind legs.
-      parts.body.setLocalEulerAngles(parts.bodyRest.x - mob.rear * 36, parts.bodyRest.y, parts.bodyRest.z);
+      parts.body.setLocalEulerAngles(parts.bodyRest.x - rear * rearPose.body, parts.bodyRest.y, parts.bodyRest.z);
+      if (rearPose.jaw && rear > 0) {
+        mob.jawA = Math.max(mob.jawA, (rear * rearPose.jaw) / 34);
+      }
+    }
+    if (parts.swell) {
+      const sac = 1 + 0.3 * mob.swell;
+      parts.swell.setLocalScale(sac, sac, sac);
     }
     const reeling = mob.state === 'stun' || mob.state === 'stagger',
       bob = moveK * 0.05 * mob.sc * Math.abs(Math.sin(TAU * gait * 2)) + (1 - Math.min(1, moveK)) * 0.012 * Math.sin(clock * 1.8),
       bodyRoll = (reeling ? Math.sin(clock * 9) * (mob.state === 'stagger' ? 4 : 7) : 0) + mob.slopeR + mob.kickR,
       bodyPitch =
-        -mob.rear * (hasBody ? 8 : 26) +
+        -mob.rear * (hasBody ? rearPose.tilt : 26) +
         mob.crouch * 7 +
         mob.lunge * -8 +
         moveK * 2.2 * Math.sin(TAU * gait * 2 + 0.7) +
@@ -2732,6 +2821,10 @@ class Mobs {
       }
       if (mob.state === 'windup' && mob.atk && mob.atk.kind === 'charge') {
         headPitch += 20;
+      }
+      if (rearPose && rearPose.head) {
+        // keeps facing the player while the body rears
+        headPitch += rearPose.head * rear;
       }
       mob.headYaw = lerp(mob.headYaw, headYaw, Math.min(1, dt * 7));
       mob.headPitch = lerp(mob.headPitch, headPitch, Math.min(1, dt * 7));

@@ -379,15 +379,24 @@ var HOLE_LOOK = {
   metal: ['#2a2c30', '#9aa1a8'],
   ground: ['#3b2b1c', '#7a5e3e'],
 };
-// Atlas layout: 4 × 4 cells, row-major from the top left.
+// Atlas layout (textures/decals.png + decals.json from the art hand-off): 4 × 4 cells of 64 px, row-major from
+// the top left. Colours are final (no tint). Holes by the surface's material family, splats by the land or beast
+// family (`family`: woods, marsh, shard), scorch for small burns and crater for blasts.
 var DECAL_CELLS = {
-  hole_wood: [0],
-  hole_stone: [1],
-  hole_metal: [2],
-  hole_ground: [3],
-  splat: [4, 5, 6],
-  scorch: [7],
+  hole_wood: [0, 1],
+  hole_stone: [2, 3],
+  hole_ground: [4, 5],
+  hole_metal: [6, 7],
+  scorch: [8],
+  crater: [9],
+  splat_woods: [10, 11],
+  splat_marsh: [12, 13],
+  splat_shard: [14, 15],
 };
+// Cell quad size per mark size: the painted holes fill about 35 of 64 px (an 11 cm hole on a 0.22 m quad at the
+// default 0.1), splats about 53 px, scorch and crater about 60 px.
+var DECAL_QUAD = { hole: 2.2, splat: 1.25, scorch: 1.6, crater: 1.375 };
+var HOLE_SURF = { wood: 'wood', stone: 'stone', rock: 'stone', metal: 'metal', iron: 'metal', ground: 'ground', dirt: 'ground' };
 class DecalLayer {
   constructor(engine) {
     this.engine = engine;
@@ -450,6 +459,9 @@ class DecalLayer {
     if (!texture) return;
     texture.addressU = pc.ADDRESS_CLAMP_TO_EDGE;
     texture.addressV = pc.ADDRESS_CLAMP_TO_EDGE;
+    // nearest, no blending between mips (the cells must not bleed into each other)
+    texture.minFilter = pc.FILTER_NEAREST_MIPMAP_NEAREST;
+    texture.magFilter = pc.FILTER_NEAREST;
     const m = new pc.StandardMaterial();
     m.name = 'decal_atlas';
     m.diffuse = new pc.Color(1, 1, 1);
@@ -475,7 +487,7 @@ class DecalLayer {
   get quadsPerMark() {
     return this.atlas ? 1 : DECAL_BOXES * 6;
   }
-  add(kind, x, y, z, nx, ny, nz, size, extra) {
+  add(kind, x, y, z, nx, ny, nz, size, extra, family = null) {
     if (!this.checked) {
       this.checked = true;
       const tex = this.engine.tex && this.engine.tex('decals');
@@ -508,6 +520,7 @@ class DecalLayer {
         v: [bx * ca - tx * sa, by * ca - ty * sa, bz * ca - tz * sa],
         size,
         extra,
+        family,
         seed: Math.random(),
       };
     const slot = this.next;
@@ -549,10 +562,18 @@ class DecalLayer {
     let quad = base;
     const s = mark.size;
     if (this.atlas) {
-      const cells = DECAL_CELLS[mark.kind === 'hole' ? 'hole_' + (mark.extra || 'ground') : mark.kind] || DECAL_CELLS.hole_ground,
+      // A blast leaves a crater, a beam or a small burn a scorch.
+      const look = mark.kind === 'scorch' && s >= 0.9 ? 'crater' : mark.kind,
+        name =
+          look === 'hole'
+            ? 'hole_' + (HOLE_SURF[mark.extra] || 'ground')
+            : look === 'splat'
+              ? 'splat_' + (DECAL_CELLS['splat_' + mark.family] ? mark.family : 'woods')
+              : look,
+        cells = DECAL_CELLS[name] || DECAL_CELLS.hole_ground,
         cell = cells[(mark.seed * cells.length) | 0],
-        tint = mark.kind === 'splat' ? cols[0].map((c) => Math.min(255, c * 1.8)) : [255, 255, 255];
-      this._quad(quad, mark, 0, 0, s * (mark.kind === 'splat' ? 1.6 : 1.3), s * (mark.kind === 'splat' ? 1.6 : 1.3), cell, tint);
+        quadSize = s * (DECAL_QUAD[look] || 1.3);
+      this._quad(quad, mark, 0, 0, quadSize, quadSize, cell, [255, 255, 255]);
       return;
     }
     // Box mode: a dark core and a few lighter chips (holes), or a cluster of flat blobs (splats, scorch).
@@ -701,9 +722,10 @@ class FxSystem {
     this.stopScale = this.stopT > 0 ? Math.min(this.stopScale, scale) : scale;
     this.stopT = Math.max(this.stopT, duration);
   }
-  // kind: 'hole' (extra = surface), 'splat' (extra = palette), 'scorch'
-  decal(kind, x, y, z, nx, ny, nz, size = 0.1, extra = null) {
-    this.decals.add(kind, x, y, z, nx, ny, nz, size, extra);
+  // kind: 'hole' (extra = surface), 'splat' (extra = palette for the voxel fallback, family = the beast's land:
+  // woods, marsh, shard), 'scorch' (size 0.9 and up draws a blast crater)
+  decal(kind, x, y, z, nx, ny, nz, size = 0.1, extra = null, family = null) {
+    this.decals.add(kind, x, y, z, nx, ny, nz, size, extra, family);
   }
   _build() {
     const app = this.engine.app,
