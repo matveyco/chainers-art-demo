@@ -12,37 +12,75 @@ import { Run } from './run.js';
 import { Hud, keyCap } from './hud.js';
 import { PLAYER, OUTPOST_UNLOCKS, JOBS, ZONES } from './config.js';
 import { pc } from '../world/engine.js';
+// The sound of each beast cue (mobs.js cb.sfx, plus pain, death and step raised here), played where the beast
+// stands. A cue is one sound id (audio.js), or one per size class: small, mid, big (elites, alphas, anything of 400 hp
+// or more), boss; crystal_<size> replaces it for Shardfall's beasts when given, still_<size> always for the crystal
+// things that never move (spire, nest: a class left out is silent for them).
 var MOB_SOUNDS = {
   alert: 'alert',
   crash: 'crash',
   blink: 'blink',
-  windup_charge: 'charge_up',
-  windup_slam: 'roar',
-  windup_beam: 'charge_up',
-  windup_leap: 'alert',
+  // Every attack has its own sound at the start of its wind-up (mobs.js).
+  windup_bite: 'wu_bite',
+  windup_charge: 'wu_charge',
+  windup_slam: 'wu_slam',
+  windup_spit: 'wu_spit',
+  windup_beam: 'wu_beam',
+  windup_mortar: 'wu_mortar',
+  windup_quill: 'wu_quill',
+  windup_leap: 'wu_leap',
+  windup_summon: 'wu_summon',
+  windup_burst: 'wu_burst',
+  windup_blink: 'wu_blink',
   strike_bite: 'bite',
+  strike_charge: 'roar',
   strike_slam: 'slam',
   strike_beam: 'beam',
-  strike_quill: 'spit',
+  strike_quill: 'st_quill',
   strike_spit: 'spit',
-  strike_mortar: 'spit',
+  strike_mortar: 'st_mortar',
   strike_summon: 'roar',
-  strike_leap: 'roar',
-  // Every attack has a sound at the start of its wind-up (mobs.js).
-  windup_bite: 'alert',
-  windup_quill: 'whoosh',
-  windup_spit: 'charge_up',
-  windup_mortar: 'charge_up',
-  windup_burst: 'charge_up',
-  windup_summon: 'howl',
-  windup_blink: 'charge_up',
-  strike_charge: 'roar',
+  strike_leap: 'st_leap',
   strike_burst: 'explode',
-  // A crystal shriek, not the UI 'warn' that announces horde waves (until a dedicated asset).
-  kamikaze: 'blink',
-  intro: 'roar',
-  death_boss: 'roar',
-  collapse: 'slam',
+  // A Shardling running in: a rising crystal whine.
+  kamikaze: 'kamikaze_whine',
+  // An elite, alpha or boss first sees you.
+  intro: { big: 'sting_elite', boss: 'sting_boss' },
+  death_boss: 'dies_boss',
+  collapse: 'boss_fall',
+  pain: {
+    small: 'pain_s',
+    mid: 'pain_m',
+    big: 'pain_l',
+    boss: 'pain_boss',
+    still_big: 'pain_crystal',
+  },
+  death: {
+    small: 'death_s',
+    mid: 'death_m',
+    big: 'death_l',
+    crystal_small: 'shatter_s',
+    crystal_mid: 'shatter_s',
+    crystal_big: 'shatter_l',
+    still_big: 'shatter_l',
+  },
+  step: { big: 'stomp_l', boss: 'stomp_boss' },
+};
+var mobSize = (mob) => {
+  const def = mob.def;
+  return def.boss ? 'boss' : def.elite || mob.alpha || def.hp >= 400 ? 'big' : def.hp >= 120 ? 'mid' : 'small';
+};
+var mobSound = (cue, mob) => {
+  const sound = MOB_SOUNDS[cue];
+  if (!sound || typeof sound === 'string') {
+    return sound || null;
+  }
+  const size = mobSize(mob);
+  if (mob.def.speed === 0) {
+    return sound['still_' + size] || null;
+  }
+  const crystal = mob.def.zone === 'shard' && sound['crystal_' + size];
+  return crystal || sound[size] || null;
 };
 class Game {
   constructor({ engine: engine, seasons: seasons, input: input, sfx: sfx, meta: meta, studio: studio }) {
@@ -172,6 +210,12 @@ class Game {
       };
     mobs.cb.hurt = (mob, dealt, zone, killed, crit, hit) => {
       const byPlayer = hit && hit.owner === player;
+      // A pain voice for a hit that hurts (a tenth of its health or 60, or a crit), at most every 0.45 s (bosses 1.2 s).
+      const hurts = crit || dealt >= Math.min((mob.maxHp || 100) * 0.1, 60);
+      if (!killed && !(hit && hit.dot) && hurts && this.time >= (mob.painT || 0)) {
+        mob.painT = this.time + (mob.def.boss ? 1.2 : 0.45);
+        mobs.cb.sfx('pain', mob);
+      }
       if (hit && hit.dot) {
         hud.number(mob.x, mob.y + mob.def.size[1] * mob.sc, mob.z, dealt, 'armor', mob);
         return;
@@ -231,12 +275,13 @@ class Game {
       if (!hit || hit.owner !== player) {
         sfx.at('kill', mob.x, mob.z, 1);
       }
+      mobs.cb.sfx('death', mob);
       if (mob.def.elite || mob.def.boss) {
         fx.shake(0.4);
       }
     };
     mobs.cb.sfx = (cue, mob) => {
-      const sound = MOB_SOUNDS[cue];
+      const sound = mobSound(cue, mob);
       if (sound) {
         sfx.at(sound, mob.x, mob.z, mob.def.boss ? 1.3 : mob.def.elite ? 1 : 0.7);
       }
@@ -1072,6 +1117,7 @@ class Game {
         this._ping();
       }
       sfx.listener(player.pos.x, player.pos.z, player.yaw);
+      this._beastSteps();
       this._lookT = (this._lookT || 0) - step;
       if (this._lookT <= 0) {
         this._lookT = 0.1;
@@ -1084,6 +1130,17 @@ class Game {
     }
     hud.frame(dt);
     input.endFrame();
+  }
+  // Footfalls of the big beasts: one per half stride of their walk cycle (mob.gait), while they move on the ground.
+  _beastSteps() {
+    for (const mob of this.mobs.list) {
+      if (!mob.alive || !(mob.def.boss || mob.def.elite || mob.alpha)) continue;
+      const foot = Math.floor(mob.gait * 2);
+      if (mob.stepN !== undefined && foot !== mob.stepN && mob.moveK > 0.25 && !(mob.air > 0)) {
+        this.mobs.cb.sfx('step', mob);
+      }
+      mob.stepN = foot;
+    }
   }
   _actors() {
     const list = this._act || (this._act = []);
