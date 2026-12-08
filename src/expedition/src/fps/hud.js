@@ -518,6 +518,16 @@ class Hud {
       if (!same) continue;
       num.v += value;
       num.e.textContent = Math.round(num.v);
+      // Re-anchor on the latest hit (a beast moves while it is sprayed) and rise again, so a long burst never
+      // lets the number fall through the ground.
+      const rise = clamp(num.y - num.y0, 0.2, 0.7);
+      num.x += x - num.x0;
+      num.z += z - num.z0;
+      num.x0 = x;
+      num.y0 = y;
+      num.z0 = z;
+      num.y = y + rise;
+      num.vy = Math.max(num.vy, 0.9);
       if ((NUMBER_RANK[kind] || 0) > (NUMBER_RANK[num.kind] || 0)) {
         num.kind = kind;
         num.e.className = 'f-dn ' + kind;
@@ -564,8 +574,8 @@ class Hud {
       const num = this.nums[i];
       num.t += dt;
       num.pop += dt;
-      num.y += num.vy * dt;
       num.vy -= 2.2 * dt;
+      num.y = Math.max(num.y0, num.y + num.vy * dt);
       const scr = num.t < num.life ? engine.toScreen(num.x, num.y, num.z) : null;
       if (!scr) {
         num.e.style.display = 'none';

@@ -280,21 +280,28 @@ class ViewModel {
   // of flame and a forward tongue, all additive. Scaled, turned and stretched at random on every shot.
   _buildFlash(def) {
     const energy = def.kind !== 'bullet',
-      mat = (hex, intensity) => {
+      mat = (hex, intensity, opacity = 0) => {
         const m = new pc.StandardMaterial();
         m.useLighting = false;
         m.useFog = false;
         m.diffuse = new pc.Color(0, 0, 0);
         m.emissive = new pc.Color().fromString(hex);
         m.emissiveIntensity = intensity;
-        m.blendType = pc.BLEND_ADDITIVE;
+        // The flame is blended over the scene (additive orange on a blue sky turns pink); the core adds light.
+        if (opacity > 0) {
+          m.blendType = pc.BLEND_NORMAL;
+          m.opacity = opacity;
+        } else {
+          m.blendType = pc.BLEND_ADDITIVE;
+        }
         m.depthWrite = false;
         m.cull = pc.CULLFACE_NONE;
         m.update();
         return m;
       },
-      hot = mat(energy ? '#e8fffb' : '#ffe9a6', 5),
-      flame = mat(energy ? def.tracer : '#ff7414', 3.4),
+      // Moderate intensities: additive emissive above ~2 clips to white under the post stack and reads pale.
+      hot = mat(energy ? '#e8fffb' : '#ffe08a', 2.2),
+      flame = mat(energy ? def.tracer : '#ff8418', energy ? 1.7 : 1.35, energy ? 0 : 0.9),
       flash = (this.flash = ent('flash')),
       piece = (material, sx, sy, sz, x, y, z, roll = 0) => {
         const node = ent('flash_p');
@@ -312,9 +319,9 @@ class ViewModel {
       };
     this.flashTongue = ent('flash_tongue');
     flash.addChild(this.flashTongue);
-    piece(hot, 0.055, 0.055, 0.03, 0, 0, 0.012);
+    piece(hot, 0.04, 0.04, 0.03, 0, 0, 0.012);
     for (let i = 0; i < 3; i++) {
-      piece(flame, 0.2, 0.05, 0.01, 0, 0, 0.026, i * 60);
+      piece(flame, 0.2, 0.05, 0.01, 0, 0, 0.026, i * 60 + 30);
     }
     for (let i = 0; i < 4; i++) {
       // short side prongs, splayed forward
@@ -712,9 +719,31 @@ class Arsenal {
       }
     }
     this._states(dt, weapon, ammo, view);
-    this._recover(dt, weapon);
-    this._trigger(dt, weapon, ammo, canAct, doubleBarrel);
+    // Recovery runs up to the moment the first shot of this frame is due, the shot leaves along that aim, and the
+    // rest of the frame recovers after it (a long frame must not let a held spray drift back before it fires).
+    const wantsNow =
+        canAct &&
+        weapon.kind !== 'beam' &&
+        !weapon.charge &&
+        (input.hit.fire || this.want > 0 || this.wantAlt > 0 || (weapon.auto && input.down.fire)),
+      beforeShot = wantsNow ? clamp(this.cds[weapon.id] || 0, 0, dt) : dt;
+    this._recover(beforeShot, weapon);
     this._applyAim();
+    this._trigger(dt, weapon, ammo, canAct, doubleBarrel);
+    this._recover(dt - beforeShot, weapon);
+    this._applyAim();
+    // Firing, charging, beaming or reloading holds the sprint off. player.update reads this next frame
+    // (player.blockSprint); until the new player does, only the gun pose lowers.
+    this.blockSprint =
+      canAct &&
+      (this.sinceShot < GUN.sprintBlock ||
+        this.beamOn ||
+        this.charge > 0 ||
+        this.state === 'reload' ||
+        (!!input.down.fire && this.state === 'ready'));
+    player.blockSprint = this.blockSprint;
+    // player.update posed the camera before this frame's shot; re-pose it so the kick shows on the shot frame.
+    if (typeof player.poseCamera === 'function') player.poseCamera();
     this._animate(dt, weapon, view);
     this.casings.update(dt);
   }
@@ -732,6 +761,7 @@ class Arsenal {
       this._reloadK = k;
       if (k >= 1) {
         if (!this.hitDone) this._seat(weapon, ammo);
+        this.spent[weapon.id] = 0;
         this.state = 'ready';
       }
     } else if (this.state === 'melee') {
@@ -770,7 +800,7 @@ class Arsenal {
   }
   _reloadKey(key, weapon, ammo, view) {
     if (key.sound && this.cb.key) {
-      this.cb.key(key.sound, weapon.id);
+      this.cb.key(key.sound, weapon.id, !!key.seat);
     }
     if (key.eject) {
       const spent = this.spent[weapon.id] || 0;
@@ -956,6 +986,8 @@ class Arsenal {
     rec.y = clamp(rec.y + step[1] * k + (Math.random() - 0.5) * 2 * jitter, -10, 10);
     rec.i++;
     rec.t = 0;
+    // Applied at once, so a second shot in the same long frame already leaves along the kicked aim.
+    this._applyAim();
   }
   // Fixed 240 Hz steps, so the drift back (and the pattern reset) does not depend on the frame rate.
   _recover(dt, weapon) {
@@ -1078,11 +1110,14 @@ class Arsenal {
         angle: 24,
         flat: true,
       });
-      fx.burst('gunsmoke', muzzle.x + aim.x * 0.45, muzzle.y + aim.y * 0.45 + 0.03, muzzle.z + aim.z * 0.45, heavy ? 5 : weapon.auto ? 1 : 3, heavy ? 2 : 1.5, {
-        dir: [aim.x, aim.y + 0.35, aim.z],
-        angle: 28,
-        speed: 0.6,
-      });
+      // An automatic leaves a thin wisp now and then; a full puff every shot would pile up over the target.
+      if (!weapon.auto || Math.random() < 0.35) {
+        fx.burst('gunsmoke', muzzle.x + aim.x * 0.3, muzzle.y + aim.y * 0.3 + 0.03, muzzle.z + aim.z * 0.3, heavy ? 5 : weapon.auto ? 1 : 3, heavy ? 2 : weapon.auto ? 0.8 : 1.5, {
+          dir: [aim.x * 0.5, aim.y * 0.5 + 0.6, aim.z * 0.5],
+          angle: 28,
+          speed: 0.6,
+        });
+      }
       // The flash light sits half a metre out so it lights the world and only grazes the gun.
       fx.flash(muzzle.x + aim.x * 0.5, muzzle.y + aim.y * 0.5, muzzle.z + aim.z * 0.5, '#ffb35a', heavy ? 6 : weapon.auto ? 2.4 : 3.8, 12, 0.07);
       if (weapon.id === 'nailer') {
@@ -1410,11 +1445,13 @@ class Arsenal {
   _charged(dt, weapon, ammo, canAct, input) {
     const view = this.view,
       cd = (this.cds[weapon.id] = Math.max(0, (this.cds[weapon.id] || 0) - dt));
-    if (this.state !== 'ready') {
+    // A charge held at death, a pause or a swap is dropped, never released (P30).
+    if (this.state !== 'ready' || !canAct) {
       this.charge = 0;
       return;
     }
-    if (canAct && input.down.fire && (ammo.mag > 0 || this.free) && cd <= 0) {
+    if (input.down.fire && (ammo.mag > 0 || this.free) && cd <= 0) {
+      if (this.charge <= 0 && this.cb.sfx) this.cb.sfx('charge_up');
       this.charge = Math.min(1, this.charge + dt / 1.1);
       view.heat = this.charge;
       if (Math.random() < dt * 40 * this.charge) {
@@ -1592,6 +1629,7 @@ class Arsenal {
         if (wall.solid && wall.solid.ref && wall.solid.ref.hurt) {
           wall.solid.ref.hurt(tickDmg, {
             owner: player,
+            quiet: true,
             x: endX,
             y: endY,
             z: endZ,

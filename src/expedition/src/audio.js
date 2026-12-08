@@ -395,7 +395,8 @@ class AudioManager {
       b.connect(lp);
       lp.connect(g);
       g.gain.value = 0;
-      g.gain.setTargetAtTime(0.11 * this.vol.sfx, c.currentTime, 0.03);
+      // bus.sfx already applies the sfx volume.
+      g.gain.setTargetAtTime(0.11, c.currentTime, 0.03);
       g.connect(this.bus.sfx);
       for (const o of [a, b, wobble]) o.start();
       this._hum = { g, nodes: [a, b, wobble] };

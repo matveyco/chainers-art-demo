@@ -109,7 +109,9 @@ class Game {
         audible = audible || !e.quiet || e.killed;
         const mob = e.mob;
         // A flinch you can see, by the share of health this volley took (elites and bosses less).
-        if (mob.alive) {
+        if (e.target) {
+          // Range targets: confirmed like a beast, no flinch (they squash on every hit already).
+        } else if (mob.alive) {
           const share = e.dealt / Math.max(1, mob.maxHp || e.dealt),
             weight = mob.def.boss ? 0.25 : mob.def.elite ? 0.5 : 1;
           mob.flinchV = (mob.flinchV || 0) + clamp(share * 900, e.quiet ? 15 : 60, 320) * weight * (e.crit ? 1.3 : 1);
@@ -151,11 +153,6 @@ class Game {
         volley = null;
         if (merged.size) confirm([...merged.values()]);
       };
-    // Beasts, their projectiles and debris run on the hit-stop clock (fx.worldScale).
-    const mobsUpdate = mobs.update.bind(mobs),
-      shotsUpdate = shots.update.bind(shots);
-    mobs.update = (dt) => mobsUpdate(dt * fx.worldScale);
-    shots.update = (dt) => shotsUpdate(dt * fx.worldScale);
     mobs.cb.hurt = (mob, dealt, zone, killed, crit, hit) => {
       const byPlayer = hit && hit.owner === player;
       if (hit && hit.dot) {
@@ -190,6 +187,21 @@ class Game {
       };
       if (volley) {
         volley.set(mob, fresh);
+      } else {
+        confirm([fresh]);
+      }
+    };
+    // Outpost range targets join the same merge: one number, one marker and one sound per target per pull.
+    this._targetHit = (ref, dealt, x, y, z, quiet = false) => {
+      const entry = volley && volley.get(ref);
+      if (entry) {
+        entry.dealt += dealt;
+        entry.quiet = entry.quiet && quiet;
+        return;
+      }
+      const fresh = { mob: ref, target: true, dealt, zone: 'body', killed: false, crit: false, quiet, x, y, z };
+      if (volley) {
+        volley.set(ref, fresh);
       } else {
         confirm([fresh]);
       }
@@ -353,7 +365,11 @@ class Game {
       this._tip('reload');
     };
     // Reload key frames: magazine out / in, rack, cylinder, shells, break-action, bolt.
-    arsenal.cb.key = (name) => sfx.play('rl_' + name);
+    // The recorded reload sample is layered under the key frame that seats the rounds.
+    arsenal.cb.key = (name, gunId, seat) => {
+      sfx.play('rl_' + name);
+      if (seat) sfx.play('reload', { vol: 0.45 });
+    };
     arsenal.cb.volley = (begin) => (begin ? beginVolley() : endVolley());
     arsenal.cb.impact = (surface, x, y, z) => sfx.at('imp_' + surface, x, z, 0.9);
     arsenal.cb.beam = (on) => sfx.hum(on);
@@ -712,15 +728,15 @@ class Game {
       ref = {
         hurt: (dmg, source) => {
           this.fx.squash(body, 0.12, 0.25);
-          this.hud.number(
+          // Merged per pull with the beast hits (_wire); number, marker and sound come from there.
+          this._targetHit(
+            ref,
+            dmg,
             source && source.x !== void 0 ? source.x : pos.x,
-            (source && source.y) || pos.y + 1.4,
+            ((source && source.y) || pos.y + 1.4) - 0.3,
             source && source.z !== void 0 ? source.z : pos.z,
-            Math.round(dmg),
-            '',
+            !!(source && source.quiet),
           );
-          this.hud.hitmarker('');
-          this.sfx.play('hit');
           this.fx.burst(
             'chips',
             (source && source.x) || pos.x,
@@ -1022,7 +1038,8 @@ class Game {
       player.update(step);
       arsenal.update(step);
       squad.update(step);
-      mobs.update(step);
+      // Beasts run on the hit-stop clock (fx.worldScale); shots.update scales all but the player's own shots.
+      mobs.update(step * this.fx.worldScale);
       shots.update(step);
       if (this.run) {
         this.run.update(step);

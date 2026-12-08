@@ -205,8 +205,12 @@ for (const id of ['nailer', 'caster', 'revolver', 'shotgun']) {
 {
   const w = await makeWorld({ weapon: 'revolver', targets: [{ x: 0.335, y: 1.62, z: -20, r: 0.3 }] });
   w.ready();
+  // Pin the cone to its centre: the first-shot spread (0.12° = 4 cm at 20 m) would otherwise decide the graze.
+  const random = Math.random;
+  Math.random = () => 0;
   w.input.press('fire');
   w.step(1 / 60);
+  Math.random = random;
   check('5 cm hit padding catches a graze', w.log.hits.length === 1);
 }
 {
@@ -282,6 +286,42 @@ for (const id of ['nailer', 'caster', 'revolver', 'shotgun']) {
   G.springStep(a, 26, 0.62, 0.1);
   for (let i = 0; i < 100; i++) G.springStep(b, 26, 0.62, 0.001);
   check('spring is exact for any frame length', near(a.x, b.x, 1e-9) && near(a.v, b.v, 1e-6), `${a.x.toFixed(6)} vs ${b.x.toFixed(6)}`);
+}
+
+// 9. Review fixes: no charged release after death or a freeze, each shot of a long frame on its own aim,
+//    sprint held off while firing.
+for (const how of ['dead', 'frozen']) {
+  const w = await makeWorld({ weapon: 'caster', level: 3, tune: 'a' });
+  w.ready();
+  w.input.press('fire');
+  w.run(0.6, 1 / 60, (i, wd) => (wd.input.down.fire = true));
+  const before = w.log.shots.length,
+    charged = w.arsenal.charge;
+  w.player[how] = true;
+  w.run(0.3, 1 / 60, (i, wd) => (wd.input.down.fire = Math.random() < 0.5));
+  check(`overcharge is dropped when ${how}`, charged > 0.4 && w.log.shots.length === before && w.arsenal.charge === 0, `charge ${charged.toFixed(2)}, ${w.log.shots.length - before} shots after`);
+}
+{
+  const w = await makeWorld({ weapon: 'nailer' });
+  w.ready();
+  const aims = [];
+  const orig = w.arsenal._dir.bind(w.arsenal);
+  w.arsenal._dir = (s, o, slot, turn) => {
+    const d = orig(0, o, slot, turn);
+    aims.push((Math.asin(d.y) * 180) / Math.PI);
+    return d;
+  };
+  w.input.down.fire = true;
+  w.run(0.3, 1 / 60);
+  const last = aims[aims.length - 1];
+  aims.length = 0;
+  w.step(0.2);
+  const climbs = aims.length >= 2 && aims[0] >= last - 0.05 && aims.every((a, i) => i === 0 || a > aims[i - 1]);
+  check('shots inside one long frame climb the pattern', climbs, `before ${last.toFixed(2)}, then ${aims.map((a) => a.toFixed(2)).join(' ')}`);
+  check('spraying holds the sprint off', w.arsenal.blockSprint === true && w.player.blockSprint === true);
+  w.input.down.fire = false;
+  w.run(0.5, 1 / 60);
+  check('sprint is free again after the spray', w.arsenal.blockSprint === false);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

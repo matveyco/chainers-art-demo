@@ -459,7 +459,11 @@ class Mobs {
     dealt = Math.max(1, Math.round(dealt));
     mob.hp -= dealt;
     mob.lastHurtBy = opts.owner || null;
-    this._flash(mob, zone === 'armor' ? '#9fd0ee' : crit ? '#ffd75a' : '#fff3c4', crit ? 0.1 : 0.06);
+    // At most one hit flash every 0.16 s, so a sprayed beast stays readable instead of staying white.
+    if (!(this.time - mob.flashAt < 0.16)) {
+      mob.flashAt = this.time;
+      this._flash(mob, zone === 'armor' ? '#9fd0ee' : crit ? '#ffd75a' : '#fff3c4', crit ? 0.1 : 0.06);
+    }
     mob.flinchV += (crit ? 9 : 5) * (mob.def.boss ? 0.25 : mob.def.elite ? 0.5 : 1);
     if (opts.knock && !mob.def.boss && !mob.def.still) {
       const knock = opts.knock / (mob.def.elite ? 3 : 1) / Math.max(0.6, mob.r);

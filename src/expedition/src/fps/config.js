@@ -19,6 +19,8 @@ var VIEW = {
     sprint: [-0.1, -0.09, 38, -14, 16],
     sprintBlend: 10,
     sprintOut: 0.35,
+    // Seconds after a shot during which the player may not start sprinting again.
+    sprintBlock: 0.35,
     flashFrames: 2,
     flashTime: 0.045,
     clickBuffer: 0.2,
