@@ -59,6 +59,11 @@ var NUM_STATE = { '': 'normal', hit: 'normal', crit: 'weak', weak: 'weak', armor
 var ARC_LIFE = 0.9;
 var ARC_MERGE = 20;
 var MELEE = { bite: 1, charge: 1, slam: 1, melee: 1 };
+// Wind-up chevrons: big telegraphed attacks always (on an edge, or under the beast when close and in view);
+// plain melee only from off-screen, so a wolf pack in front does not keep both edges lit.
+var WINDUP_BIG = { charge: 1, leap: 1, mortar: 1 };
+var WINDUP_OFFSCREEN = { bite: 1, slam: 1 };
+var WINDUP_NEAR = 8;
 var KILL_LINE_LIFE = 1.8;
 var CLASS_NAME = { inf: 'Infantry', arc: 'Archer', cav: 'Cavalry' };
 var TROOP_NAME = { inf: 'Infantry', arc: 'Archers', cav: 'Cavalry' };
@@ -252,7 +257,14 @@ class Hud {
     this.tacT = 0;
     this.heroes = [];
     this.fog = null;
-    this.reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    this.reduced = false;
+    if (typeof matchMedia === 'function') {
+      const query = matchMedia('(prefers-reduced-motion: reduce)');
+      this.reduced = query.matches;
+      // Followed live: the player may flip the OS setting mid-run.
+      if (query.addEventListener) query.addEventListener('change', (e) => (this.reduced = e.matches));
+    }
+    this.kickT = 0;
     this._buildCompass();
     this._resize();
     window.addEventListener('resize', () => this._resize());
@@ -311,6 +323,10 @@ class Hud {
         this.tactical(false);
       }
     });
+    // Once the run is over (death or result) the combat cues stop: no low-health pulse, shield countdown or boss bar
+    // behind the result panel.
+    this.ended = !!(run && run.over);
+    this._set('ended', this.ended, (on) => this.el.classList.toggle('ended', on));
     this._reticle();
     this._hitm(dt);
     this._vitals();
@@ -347,7 +363,13 @@ class Hud {
       gap = (Math.tan(arsenal.spread * DEG) / Math.tan(fov * 0.5 * DEG)) * (vh / 2),
       px = Math.round(clamp(gap, 3, vh * 0.18));
     this.gapPx = px;
-    this._set('gap', px, (value) => dom.reticle.style.setProperty('--gap', value + 'px'));
+    // Kicks out for ~30 ms on each shot (set by _weapon when the magazine drops); none under reduced motion.
+    let kick = 0;
+    if (this.kickT > 0) {
+      kick = Math.round(6 * this.scale);
+      this.kickT -= this.dt;
+    }
+    this._set('gap', px + kick, (value) => dom.reticle.style.setProperty('--gap', value + 'px'));
     const ads = arsenal.ads > 0.6,
       kind =
         weapon.pellets > 1
@@ -386,7 +408,11 @@ class Hud {
     const cls = MARKER_CLASS[kind] || 'body',
       now = this.time,
       cur = this.hm,
-      len = info && info.of > 1 ? 8 + 8 * clamp((info.pellets || 1) / info.of, 0, 1) : 0;
+      // Pellet share only sets the length of plain body / armour ticks: weak, break and kill keep their class length.
+      len =
+        info && info.of > 1 && (cls === 'body' || cls === 'armor')
+          ? 8 + 8 * clamp((info.pellets || 1) / info.of, 0, 1)
+          : 0;
     if (cur && cur.t < cur.dur) {
       const curKill = cur.cls === 'kill' || cur.cls === 'weakkill';
       // A kill holds its X for 440 ms: a weaker hit landing meanwhile does not replace it.
@@ -430,12 +456,12 @@ class Hud {
       alpha = 1;
     if (kill) {
       // The red X snaps shut in 60 ms, holds 380 ms, then fades.
-      const snap = Math.min(1, hm.t / 0.06);
+      const snap = this.reduced ? 1 : Math.min(1, hm.t / 0.06);
       gap = (hm.cls === 'weakkill' ? 5 : 3) + (1 - snap) * 10;
       alpha = hm.t < 0.44 ? 1 : 1 - (hm.t - 0.44) / (hm.dur - 0.44);
     } else if (hm.cls === 'break') {
       // Brackets fly out and eight shards burst.
-      gap = 14 + 12 * Math.sqrt(k);
+      gap = this.reduced ? 20 : 14 + 12 * Math.sqrt(k);
       alpha = k < 0.5 ? 1 : 1 - (k - 0.5) / 0.5;
     } else {
       // Pops on the hit frame (reduced motion: no pop) and snaps in.
@@ -487,7 +513,7 @@ class Hud {
     this._set('hp', hp, (value) => (dom.hpN.textContent = value));
     this._set('hpmax', Math.round(stats.hp), (value) => (dom.hpMax.textContent = '/ ' + value));
     this._blocks('hpb', dom.hpBlocks, frac);
-    const low = frac < 0.3 && !player.dead,
+    const low = frac < 0.3 && !player.dead && !this.ended,
       crit = low && frac < 0.15;
     this._set('low', low, (on) => {
       dom.vitals.classList.toggle('low', on);
@@ -498,7 +524,7 @@ class Hud {
     // Shield: numerals with max; at zero, "back in N s" until the regeneration delay is over.
     const shieldMax = Math.round(stats.shield),
       delay = PLAYER.shieldDelay * (stats.shieldDelay || 1) - (player.sinceHit || 0),
-      down = shieldMax > 0 && player.shield < 0.5 && delay > 0;
+      down = shieldMax > 0 && player.shield < 0.5 && delay > 0 && !this.ended;
     this._set('shdown', down ? Math.ceil(delay) : 0, (secs) => {
       dom.shN.classList.toggle('hide', !!secs || shieldMax <= 0);
       dom.shDown.classList.toggle('hide', !secs);
@@ -588,6 +614,7 @@ class Hud {
     if (prevMag !== undefined && this.v.gunId === arsenal.id && ammo.mag < prevMag && !reloading && !beam) {
       dom.mag.classList.add('shot');
       this.v.magFlash = true;
+      if (!this.reduced) this.kickT = 0.03;
     }
     this.v.gunId = arsenal.id;
     this._set('mag', magText, (text) => (dom.mag.textContent = text));
@@ -665,7 +692,7 @@ class Hud {
     this._set('wN', count, (value) => (dom.woundedN.textContent = value));
     const byType = wounded.byType || {},
       parts = ['inf', 'arc', 'cav'].filter((type) => byType[type] > 0).map((type) => `${byType[type]} ${TROOP_NAME[type]}`),
-      forecast = wounded.forecast != null ? `forecast was about ${Math.round(wounded.forecast)}` : '',
+      forecast = wounded.forecast != null ? `forecast about ${Math.round(wounded.forecast)}` : '',
       line = [parts.join(', '), forecast].filter(Boolean).join(' \xB7 ');
     this._set('wLine', line, (text) => {
       dom.woundedLine.textContent = text;
@@ -864,7 +891,7 @@ class Hud {
   _boss() {
     const mob = this.bossMob,
       dom = this.d,
-      show = !!mob && mob.hp > 0;
+      show = !!mob && mob.hp > 0 && !this.ended;
     this._set('bosson', show ? mob.id : 0, (id) => {
       dom.boss.classList.toggle('hide', !id);
       if (id) {
@@ -874,7 +901,9 @@ class Hud {
       }
     });
     if (!show) return;
-    const phases = mob.def.phases || 3;
+    // Segments are blocks of health (three unless the beast has real phases); the phase label only shows real ones.
+    const realPhases = mob.def.phases > 1,
+      phases = realPhases ? mob.def.phases : 3;
     this._set('bossSegs', phases, (n) => {
       dom.bossSegs.innerHTML = '<div class="bseg"><u></u><i></i></div>'.repeat(n);
       this.bossSegEls = [...dom.bossSegs.children].map((seg) => ({ i: seg.querySelector('i'), u: seg.querySelector('u'), ti: null, tu: null }));
@@ -907,7 +936,7 @@ class Hud {
       burst = sores.filter((sore) => !sore.alive).length,
       hint = sores.length ? `Shoot the glowing sores \xB7 ${burst} of ${sores.length} burst` : 'Bring it down';
     this._set('bossHint', hint, (text) => (dom.bossHint.textContent = text));
-    this._set('bossPh', phase, (p) => (dom.bossPhase.textContent = `Phase ${p} of ${n}`));
+    this._set('bossPh', realPhases ? phase : 0, (p) => (dom.bossPhase.textContent = p ? `Phase ${p} of ${n}` : ''));
     this._set('bossPc', Math.ceil(frac * 100), (pct) => (dom.bossPct.textContent = pct + ' %'));
   }
 
@@ -918,38 +947,48 @@ class Hud {
       out = this.heroes,
       player = game.player;
     out.length = 0;
-    const mates = game.squad.mates;
+    const mates = game.squad.mates,
+      pool = this.heroPool || (this.heroPool = []),
+      // Row objects are reused frame to frame: no garbage in the hot path.
+      row = (i) => pool[i] || (pool[i] = {});
     if (run && Array.isArray(run.heroes)) {
       for (const hero of run.heroes) {
-        const mate = mates.find((m) => m.chainer && m.chainer.id === hero.id);
-        out.push({
-          id: hero.id,
-          name: hero.name,
-          cls: hero.cls,
-          hp: hero.hp,
-          maxHp: hero.maxHp || 1,
-          down: !!hero.down,
-          bleed: hero.bleed || 0,
-          dist: hero.dist != null ? hero.dist : mate ? Math.hypot(mate.pos.x - player.pos.x, mate.pos.z - player.pos.z) : 0,
-          mate,
-        });
+        let mate = null;
+        for (const m of mates) {
+          if (m.chainer && m.chainer.id === hero.id) {
+            mate = m;
+            break;
+          }
+        }
+        const r = row(out.length);
+        r.id = hero.id;
+        r.name = hero.name;
+        r.cls = hero.cls;
+        r.role = '';
+        r.hp = hero.hp;
+        r.maxHp = hero.maxHp || 1;
+        r.down = !!hero.down;
+        r.bleed = hero.bleed || 0;
+        r.dist = hero.dist != null ? hero.dist : mate ? Math.hypot(mate.pos.x - player.pos.x, mate.pos.z - player.pos.z) : 0;
+        r.mate = mate;
+        out.push(r);
       }
       return out;
     }
     for (const mate of mates) {
       if (mate.caged) continue;
-      out.push({
-        id: mate.chainer.id,
-        name: mate.name,
-        cls: mate.cls || null,
-        role: mate.role ? mate.role.name : '',
-        hp: mate.hp,
-        maxHp: mate.maxHp || 1,
-        down: !!mate.down,
-        bleed: mate.bleed || 0,
-        dist: Math.hypot(mate.pos.x - player.pos.x, mate.pos.z - player.pos.z),
-        mate,
-      });
+      const r = row(out.length);
+      r.id = mate.chainer.id;
+      r.name = mate.name;
+      r.cls = mate.cls || null;
+      r.role = mate.role ? mate.role.name : '';
+      r.hp = mate.hp;
+      r.maxHp = mate.maxHp || 1;
+      r.down = !!mate.down;
+      r.bleed = mate.bleed || 0;
+      r.dist = Math.hypot(mate.pos.x - player.pos.x, mate.pos.z - player.pos.z);
+      r.mate = mate;
+      out.push(r);
     }
     return out;
   }
@@ -957,8 +996,12 @@ class Hud {
     const game = this.g,
       dom = this.d,
       heroes = this._heroList(run);
-    const anyDown = heroes.some((hero) => hero.down),
-      sig = heroes.map((h) => h.id + (h.down ? 'd' : h.hp / h.maxHp < 0.35 ? 'l' : 'o')).join(',');
+    let anyDown = false,
+      sig = '';
+    for (const h of heroes) {
+      if (h.down) anyDown = true;
+      sig += h.id + (h.down ? 'd' : h.hp / h.maxHp < 0.35 ? 'l' : 'o') + ',';
+    }
     this._set('mates', sig, () => {
       dom.squad.innerHTML =
         heroes
@@ -1017,7 +1060,18 @@ class Hud {
       this._usedT -= this.dt;
       if (this._usedT <= 0) this._usedSupport = null;
     }
-    const sig = sup ? JSON.stringify(sup) + (this._usedSupport || '') : '';
+    const st = sup && sup.stand,
+      vo = sup && sup.volley,
+      ha = sup && sup.haul,
+      sig = sup
+        ? (st ? st.left + '/' + st.total : '-') +
+          '|' +
+          (vo ? vo.left + '/' + vo.total + (vo.called ? 'c' : '') : '-') +
+          '|' +
+          (ha ? Math.round(ha.carried) + '/' + Math.round(ha.cap) : '-') +
+          '|' +
+          (this._usedSupport || '')
+        : '';
     this._set('sup', sig, () => {
       dom.supports.classList.toggle('hide', !sup);
       if (!sup) return;
@@ -1220,7 +1274,8 @@ class Hud {
           rad = Math.min(vw, vh) * 0.42;
         sx = clamp(vw / 2 + Math.sin(ang) * rad * (vw / vh) * 0.9, 40, vw - 40);
         // kept clear of the compass, objective and boss bar at the top
-        sy = clamp(vh / 2 - Math.cos(ang) * rad, vh * 0.24, vh - 140 * this.scale);
+        // and above the tutorial hint line while one shows
+        sy = clamp(vh / 2 - Math.cos(ang) * rad, vh * 0.24, vh - (this.v.hint ? 215 : 140) * this.scale);
         edge = true;
       } else continue;
       const cls =
@@ -1353,7 +1408,7 @@ class Hud {
         continue;
       }
       const pop = this.reduced ? 1 : num.pop < 0.08 ? 1.25 - (num.pop / 0.08) * 0.25 : 1,
-        rise = killed ? Math.min(1, age / 0.6) * 24 * s : 0,
+        rise = killed && !this.reduced ? Math.min(1, age / 0.6) * 24 * s : 0,
         tr = `translate(${Math.round(at.x)}px, ${Math.round(at.y - rise)}px) translate(-50%, -100%) scale(${pop.toFixed(2)})`,
         op = killed ? (age < 0.25 ? 1 : 1 - (age - 0.25) / 0.35).toFixed(2) : age < life - 0.25 ? '1' : Math.max(0, (life - age) / 0.25).toFixed(2);
       if (num.tr !== tr) {
@@ -1425,27 +1480,59 @@ class Hud {
       }
     }
   }
-  // Wind-up warning: a beast winding up an attack on you, off-screen or close: an amber chevron on that edge
-  // for the wind-up time, with the attack's name.
+  // Wind-up warning (artboard 01): a beast winding up a big attack on you (charge, leap, mortar) gets an amber
+  // chevron on the screen edge for the wind-up time; a bite or slam only when it comes from off-screen.
+  // A big wind-up close by and in view gets its cue under the beast itself, never on an edge.
+  // Chevrons on the same edge stack along it instead of sharing one spot.
   _windups() {
     const game = this.g,
       player = game.player,
+      engine = game.engine,
+      s = this.scale,
       vw = window.innerWidth,
       vh = window.innerHeight,
-      fov = game.engine.camera.camera.fov,
+      fov = engine.camera.camera.fov,
       halfH = Math.atan(Math.tan(fov * 0.5 * DEG) * (vw / vh)) / DEG,
-      heading = this.heading || 0;
+      heading = this.heading || 0,
+      perSide = this._wuSide || (this._wuSide = { left: 0, right: 0, bottom: 0, under: 0 }),
+      scr = this._wscr || (this._wscr = { x: 0, y: 0 });
+    perSide.left = perSide.right = perSide.bottom = perSide.under = 0;
     let used = 0;
     for (const mob of game.mobs.list) {
       if (used >= 4) break;
       if (!mob.alive || mob.state !== 'windup' || !mob.atk || mob.target !== player) continue;
+      const kind = mob.atk.kind || '',
+        big = WINDUP_BIG[kind],
+        melee = WINDUP_OFFSCREEN[kind];
+      if (!big && !melee) continue;
       const dx = mob.x - player.pos.x,
         dz = mob.z - player.pos.z,
         dist = Math.hypot(dx, dz),
         bearing = (Math.atan2(dx, -dz) / DEG + 360) % 360,
         rel = ((bearing - heading + 540) % 360) - 180,
         off = Math.abs(rel) > halfH - 4;
-      if (!off && dist > 6) continue;
+      let side, x, y;
+      if (off) {
+        side = Math.abs(rel) > 150 ? 'bottom' : rel < 0 ? 'left' : 'right';
+        const n = perSide[side]++,
+          k = clamp((Math.abs(rel) - halfH) / (180 - halfH), 0, 1);
+        if (side === 'bottom') {
+          x = vw / 2 + (rel < 0 ? -1 : 1) * ((180 - Math.abs(rel)) * 4 + n * 70) * s;
+          y = vh - 150 * s;
+        } else {
+          x = side === 'left' ? 30 * s : vw - 30 * s;
+          y = Math.min(vh * (0.45 + 0.35 * k) + n * 64 * s, vh - 170 * s);
+        }
+      } else {
+        if (!big || dist > WINDUP_NEAR) continue;
+        // In view and close: under its feet, clamped clear of the top bars and the bottom clusters.
+        const at = engine.toScreen(mob.x, mob.y, mob.z, scr);
+        if (!at) continue;
+        side = 'under';
+        const n = perSide.under++;
+        x = clamp(at.x, 60 * s, vw - 60 * s);
+        y = clamp(at.y + 20 * s + n * 44 * s, vh * 0.24, vh - 170 * s);
+      }
       let el = this.windEls[used];
       if (!el) {
         el = document.createElement('div');
@@ -1455,23 +1542,13 @@ class Hud {
         this.windEls.push(el);
       }
       used++;
-      const side = Math.abs(rel) > 150 ? 'bottom' : rel < 0 ? 'left' : 'right',
-        k = clamp((Math.abs(rel) - halfH) / (180 - halfH), 0, 1);
-      let x, y;
-      if (side === 'bottom') {
-        x = vw / 2 + (rel < 0 ? -1 : 1) * (180 - Math.abs(rel)) * 4 * this.scale;
-        y = vh - 150 * this.scale;
-      } else {
-        x = side === 'left' ? 30 * this.scale : vw - 30 * this.scale;
-        y = vh * (0.45 + 0.35 * k);
-      }
       const t = `translate(${Math.round(x)}px, ${Math.round(y)}px) translate(-50%, -50%)`,
-        label = (mob.atk.kind || '').toUpperCase(),
+        label = kind.toUpperCase(),
         sig = side + label;
       if (el._s !== sig) {
         el._s = sig;
         el.dataset.side = side;
-        el.firstChild.textContent = side === 'left' ? '‹' : side === 'right' ? '›' : '⌄';
+        el.firstChild.textContent = side === 'left' ? '\u2039' : side === 'right' ? '\u203A' : side === 'bottom' ? '\u2304' : '!';
         el.lastChild.textContent = label;
       }
       if (el._t !== t) {
@@ -1875,10 +1952,10 @@ class Hud {
       sub = camp
         ? `${camp.name} \xB7 ${zone.name} \xB7 Level ${camp.level}`
         : `${JOBS[run.offer.type] ? JOBS[run.offer.type].name : 'Expedition'} \xB7 ${zone.name} \xB7 threat ${run.threat}`;
-    t.how.textContent = this.tacHeld ? 'held \xB7 the fight goes on' : 'open \xB7 the fight goes on';
-    t.title.textContent = title;
-    t.sub.textContent = sub;
-    t.clock.textContent = fmtClock(run.time);
+    this._txt(t.how, this.tacHeld ? 'held \xB7 the fight goes on' : 'open \xB7 the fight goes on');
+    this._txt(t.title, title);
+    this._txt(t.sub, sub);
+    this._txt(t.clock, fmtClock(run.time));
     // Steps: done struck through, current amber, next dimmed.
     const nearest = this._nearestGoal();
     const stepRows = steps
@@ -1891,7 +1968,7 @@ class Hud {
         return `<div class="step ${state}"><i></i><b>${escapeHtml(shown)}</b><small>${note}</small></div>`;
       })
       .join('');
-    t.steps.innerHTML = `<span class="cap">Steps</span>${stepRows}`;
+    this._html(t.steps, `<span class="cap">Steps</span>${stepRows}`);
     // Squad and what the troops have left.
     const heroRows = this.heroes
       .map((hero) => {
@@ -1923,26 +2000,50 @@ class Hud {
             sup.haul ? troopCell('cav', `Carrying ${Math.round(sup.haul.carried)} of ${Math.round(sup.haul.cap)}`) : '',
           ].join('')
         : '';
-    t.squad.innerHTML =
+    this._html(
+      t.squad,
       `<span class="cap">Squad</span>${heroRows || '<span class="dim" style="font-size:14px;font-weight:700">Alone: more scrap and experience</span>'}` +
-      (troopRows ? `<div class="rule"></div><div class="troops">${troopRows}</div>` : '');
+        (troopRows ? `<div class="rule"></div><div class="troops">${troopRows}</div>` : ''),
+    );
     // Stakes: wounded against the forecast; loot against the haul cap; Relics on a win.
     const wounded = run.wounded,
       byType = wounded && wounded.byType ? wounded.byType : {},
       kinds = ['inf', 'arc', 'cav'].filter((type) => byType[type] > 0).map((type) => `${byType[type]} ${TROOP_NAME[type]}`),
       cap = sup && sup.haul ? Math.round(sup.haul.cap) : 0,
       relics = run.relics != null ? run.relics : camp && camp.relics != null ? camp.relics : null;
-    t.stakes.innerHTML =
+    this._html(
+      t.stakes,
       (wounded
-        ? `<div class="pnl"><span class="cap" style="color:var(--wound-text)">Wounded so far</span><div class="big"><b>${wounded.count | 0}</b><span>${kinds.join(', ') || 'none yet'}</span></div><p>${wounded.forecast != null ? `Forecast was about ${Math.round(wounded.forecast)}. ` : ''}A stand used, a hero left down or beasts at the wagon add more.</p></div>`
+        ? `<div class="pnl"><span class="cap" style="color:var(--wound-text)">Wounded so far</span><div class="big"><b>${wounded.count | 0}</b><span>${kinds.join(', ') || 'none yet'}</span></div><p>${wounded.forecast != null ? `Forecast about ${Math.round(wounded.forecast)}. ` : ''}A stand used, a hero left down or beasts at the wagon add more.</p></div>`
         : '') +
-      `<div class="pnl"><span class="cap">Carried</span><div class="srow"><img src="${iconUrl('pk_scrap')}" alt=""><b>${run.scrap | 0}</b><small>${cap ? `scrap of ${cap}` : 'scrap'}</small></div>${run.shard ? `<div class="srow"><img src="${iconUrl('pk_shard')}" alt=""><b>${run.shard}</b><small>shard${heldWord(run.shard)}</small></div>` : ''}${relics != null ? `<div class="srow"><img src="${iconUrl('item_trophy')}" alt=""><b>+${relics}</b><small>Relics on a win</small></div>` : ''}</div>`;
+      `<div class="pnl"><span class="cap">Carried</span><div class="srow"><img src="${iconUrl('pk_scrap')}" alt=""><b>${run.scrap | 0}</b><small>${cap ? `scrap of ${cap}` : 'scrap'}</small></div>${run.shard ? `<div class="srow"><img src="${iconUrl('pk_shard')}" alt=""><b>${run.shard}</b><small>shard${heldWord(run.shard)}</small></div>` : ''}${relics != null ? `<div class="srow"><img src="${iconUrl('item_trophy')}" alt=""><b>+${relics}</b><small>Relics on a win</small></div>` : ''}</div>`,
+    );
     // Field perks with names and stacks.
     const perks = Object.entries(run.perks || {})
       .filter(([id]) => PERKS[id])
       .map(([id, stacks]) => `<span class="pk">${escapeHtml(PERKS[id].name)}${stacks > 1 ? ` <em>\xD7${stacks}</em>` : ''} <small>${escapeHtml(PERKS[id].text || '')}</small></span>`)
       .join('');
-    t.perks.innerHTML = `<span class="cap">Field perks \xB7 Rank ${run.level}</span><div class="list">${perks || '<span class="dim" style="font-size:14px;font-weight:700">None yet: kills raise your Rank</span>'}</div>`;
+    this._html(
+      t.perks,
+      `<span class="cap">Field perks \xB7 Rank ${run.level}</span><div class="list">${perks || '<span class="dim" style="font-size:14px;font-weight:700">None yet: kills raise your Rank</span>'}</div>`,
+    );
+  }
+  // DOM writes only on change: the Tab text panels are rebuilt as strings, but written only when they differ.
+  _html(el, html) {
+    if (el._html === html) return;
+    el._html = html;
+    el.innerHTML = html;
+  }
+  _txt(el, text) {
+    if (el._txt === text) return;
+    el._txt = text;
+    el.textContent = text;
+  }
+  // The Tab map is drawn at mission start (game.js, behind the travel screen) so the first Tab press does not hitch.
+  prepMap() {
+    if (!this.g.run) return;
+    if (!this.tacBuilt) this._tacBuild();
+    this._tacMap();
   }
 }
 var hex = (color) => [1, 3, 5].map((i) => parseInt(color.slice(i, i + 2), 16));

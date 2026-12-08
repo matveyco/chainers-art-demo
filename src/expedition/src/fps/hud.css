@@ -1951,3 +1951,17 @@ body.hud-lowhp canvas#app {
     transition: none !important;
   }
 }
+/* A close big wind-up in view: the cue sits under the beast, not on an edge. */
+.windup[data-side='under'] b {
+  font-size: max(22px, calc(28px * var(--s)));
+}
+/* Run over (death or result): the combat cues stop behind the result panel. */
+#hud.ended .hud-center,
+#hud.ended #hud-arcs,
+#hud.ended #hud-marks,
+#hud.ended #hud-nums,
+#hud.ended #hud-fx,
+#hud.ended #boss,
+#hud.ended #holdout {
+  display: none;
+}

@@ -164,6 +164,81 @@ const step = (hud, dt) => {
   );
 }
 
+{
+  // The pellet share only sets body / armour tick length: a shotgun kill keeps the class's 22 px X.
+  const hud = makeHud();
+  for (const cls of ['kill', 'weakkill', 'weak', 'break']) {
+    hud.hm = null;
+    hud.hitmarker(cls, { pellets: 3, of: 10 });
+    check(`pellets: a '${cls}' marker keeps its class tick length`, hud.d.hitm.props['--hl'] === undefined, hud.d.hitm.props['--hl']);
+  }
+  hud.hm = null;
+  hud.hitmarker('armor', { pellets: 5, of: 10 });
+  check('pellets: armour ticks still scale by pellets landed', +hud.d.hitm.props['--hl'] === 12, hud.d.hitm.props['--hl']);
+}
+
+// ---- Wind-up chevrons: big attacks on an edge or under the beast; melee only from off-screen; stacked, never on one spot
+{
+  const prevDoc = globalThis.document,
+    prevWin = globalThis.window;
+  globalThis.window = { innerWidth: 1920, innerHeight: 1080 };
+  globalThis.document = {
+    createElement: () => Object.assign(fakeEl(), { firstChild: { textContent: '' }, lastChild: { textContent: '' } }),
+  };
+  const hud = makeHud();
+  hud.windEls = [];
+  hud.heading = 0; // facing north (−z)
+  const mobs = [];
+  const player = { pos: { x: 0, z: 0 } };
+  hud.g = {
+    player,
+    mobs: { list: mobs },
+    engine: {
+      camera: { camera: { fov: 70 } },
+      // in view: straight ahead projects to the screen centre, a bit below the horizon
+      toScreen: (x, y, z, o) => Object.assign(o, { x: 960 + x * 40, y: 620 }),
+    },
+  };
+  const beast = (x, z, kind) => ({ alive: true, state: 'windup', atk: { kind }, target: player, x, y: 0, z });
+  const shown = () => hud.windEls.filter((el) => !el._h && el._s);
+  // A bear slamming 4.5 m dead ahead: you can see it, no edge cue.
+  mobs.push(beast(0, -4.5, 'slam'));
+  hud._windups();
+  check('wind-up: an on-screen slam gets no chevron', shown().length === 0);
+  // A boar charging 5 m ahead: cue under the beast, not on a side edge.
+  mobs.length = 0;
+  mobs.push(beast(0, -5, 'charge'));
+  hud._windups();
+  const under = shown()[0];
+  check(
+    'wind-up: a close charge in view sits under the beast',
+    !!under && under.dataset.side === 'under' && /translate\(960px/.test(under.style.transform || under._t),
+    under ? under.dataset.side + ' ' + under._t : 'none',
+  );
+  // A charge far ahead in view: no cue (you can see it coming).
+  mobs.length = 0;
+  mobs.push(beast(0, -30, 'charge'));
+  hud._windups();
+  check('wind-up: a far charge in view gets no chevron', shown().length === 0);
+  // Two bites from the left, off-screen: two chevrons on the left edge, at different heights.
+  mobs.length = 0;
+  mobs.push(beast(-5, 1, 'bite'), beast(-5, 1.2, 'bite'));
+  hud._windups();
+  const left = shown();
+  check(
+    'wind-up: off-screen bites stack along the edge',
+    left.length === 2 && left.every((el) => el.dataset.side === 'left') && left[0]._t !== left[1]._t,
+    left.map((el) => el._t).join(' / '),
+  );
+  // A wolf biting in front: no chevron.
+  mobs.length = 0;
+  mobs.push(beast(0.5, -2, 'bite'));
+  hud._windups();
+  check('wind-up: an on-screen bite gets no chevron', shown().length === 0);
+  globalThis.document = prevDoc;
+  globalThis.window = prevWin;
+}
+
 // ---- Damage numbers: one per target, summed within 650 ms, state escalates
 {
   const hud = makeHud();

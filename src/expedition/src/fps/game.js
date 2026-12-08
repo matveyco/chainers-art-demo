@@ -863,6 +863,7 @@ class Game {
       seasons.set(zone.look, true);
       level.buildMission(offer);
       this.run = new Run(this, offer);
+      this.hud.prepMap(); // the Tab map is drawn here, behind the travel screen, not on the first Tab press
       player.stats = meta.stats();
       player.reset();
       player.place(level.spawn.x, level.spawn.z, level.spawn.yaw);
