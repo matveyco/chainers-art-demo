@@ -83,6 +83,8 @@ var SORE_SLACK = 0.1;
 var SORE_SLACK_BOSS = 0.16;
 // How much deeper than the surface the shot lands on a sore seen by the ring may lie (plus the ring).
 var SORE_DEPTH = 0.12;
+var SEAL = 0.025;
+var SEAL_DEPTH = 0.3;
 var ARMOR_TOL = 0.15;
 // A head surface this close behind what the ray meets first (fur, a mane) still takes the shot.
 var HEAD_TOL = 0.15;
@@ -1057,7 +1059,38 @@ class Mobs {
         return false;
       }
     }
-    return true;
+    return !this._soreInFront(t, ox, oy, oz, dirX, dirY, dirZ);
+  }
+  // A sore seen through a crack: if rays SEAL m to both sides of the shot (left and right, or above
+  // and below) meet something drawn more than SEAL_DEPTH in front of it (a recessed sore's own rim
+  // is closer than that), the shot slipped through a seam between two body pieces, and the sore on
+  // the far side does not count.
+  _sealed(entered, t, ox, oy, oz, dirX, dirY, dirZ) {
+    let ax = -dirZ,
+      az = dirX;
+    const len = Math.hypot(ax, az) || 1;
+    ax /= len;
+    az /= len;
+    const bx = dirY * az,
+      by = dirZ * ax - dirX * az,
+      bz = -dirY * ax,
+      shut = (u, v) => !this._openTo(entered, t - SEAL_DEPTH, null, ox + ax * u + bx * v, oy + by * v, oz + az * u + bz * v, dirX, dirY, dirZ);
+    // A crack is drawn on both sides of the shot; the edge of a leg or head in front only on one.
+    return !((shut(SEAL, 0) && shut(-SEAL, 0)) || (shut(0, SEAL) && shut(0, -SEAL)));
+  }
+  // Is another sore of the beast drawn on the ray before t? (A sore is no hit volume, so without
+  // this a far-side sore would show through the near one.) The beast and the sore being tested are
+  // set by rayHit.
+  _soreInFront(t, ox, oy, oz, dirX, dirY, dirZ) {
+    const mob = this._occMob;
+    if (!mob) return false;
+    for (const other of mob.parts.weak) {
+      if (other === this._occSelf || !other.alive || !isMeshNode(other.n)) continue;
+      if (rayVsLocalTris(this._inv(other), nodeTris(other.n), ox, oy, oz, dirX, dirY, dirZ, t - 0.005) >= 0) {
+        return true;
+      }
+    }
+    return false;
   }
   // Is an open sore honestly hit? Yes where its own triangles are the first thing drawn on the
   // ray; and, so small sores stay easy to hit (HIT_ZONES.weakMin), when a visible part of the
@@ -1067,7 +1100,7 @@ class Mobs {
   _soreHit(mob, weak, inv, entered, pad, ox, oy, oz, dirX, dirY, dirZ, maxT, firstT = 1 / 0) {
     const soreTris = nodeTris(weak.n),
       tSore = rayVsLocalTris(inv, soreTris, ox, oy, oz, dirX, dirY, dirZ, maxT);
-    if (tSore >= 0 && this._openTo(entered, tSore, null, ox, oy, oz, dirX, dirY, dirZ)) {
+    if (tSore >= 0 && this._openTo(entered, tSore, null, ox, oy, oz, dirX, dirY, dirZ) && this._sealed(entered, tSore, ox, oy, oz, dirX, dirY, dirZ)) {
       return true;
     }
     const half = Math.min(weak.max[0] - weak.min[0], weak.max[1] - weak.min[1], weak.max[2] - weak.min[2]) * 0.5 * mob.sc,
@@ -1142,7 +1175,7 @@ class Mobs {
         return false;
       }
     }
-    return true;
+    return !this._soreInFront(t, ox, oy, oz, dirX, dirY, dirZ);
   }
   // Where the ray first meets the drawn surface of a head node (head, jaw) inside one of its head
   // boxes, behind the first box entered; -1 if it does not.
@@ -1182,6 +1215,8 @@ class Mobs {
       if (rayVsSphere(ox, oy, oz, dirX, dirY, dirZ, mob.x, mob.y + mob.boundY + mob.air, mob.z, mob.boundR + pad, bestT) < 0) continue;
       const parts = mob.parts,
         padLocal = pad / mob.sc;
+      this._occMob = mob;
+      this._occSelf = null;
       let firstT = 1 / 0,
         zone = 'body',
         part = null;
@@ -1221,6 +1256,7 @@ class Mobs {
       }
       for (const weak of parts.weak) {
         if (!weak.alive || (weak.onRear && mob.rear < 0.4)) continue;
+        this._occSelf = weak;
         const cover = weak.cover && weak.cover.alive ? weak.cover : null;
         const inv = this._inv(weak);
         let t = rayVsLocalBox(inv, weak.min, weak.max, padLocal, ox, oy, oz, dirX, dirY, dirZ, bestT),
@@ -1245,6 +1281,7 @@ class Mobs {
           part = weak;
         }
       }
+      this._occMob = this._occSelf = null;
       const mobT = Math.min(firstT, specT);
       if (mobT < bestT) {
         bestT = mobT;
