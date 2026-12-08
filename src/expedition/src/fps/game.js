@@ -668,9 +668,16 @@ class Game {
       document.body.appendChild(el);
     }
     if (text) {
-      el.innerHTML = `<div>${text}<div style="font:700 15px Geologica,sans-serif;opacity:.75;margin-top:10px">${this._loadSub || ''}</div></div>`;
+      // The login card is still fading out (main.js): the title waits until it is gone instead of showing through.
+      const login = document.getElementById('login'),
+        fading = !!login && login.classList.contains('out') && login.style.display !== 'none';
+      el.innerHTML = `<div${fading ? ' style="opacity:0;transition:opacity .3s .5s"' : ''}>${text}<div style="font:700 15px Geologica,sans-serif;opacity:.75;margin-top:10px">${this._loadSub || ''}</div></div>`;
       el.style.opacity = '1';
       el.style.pointerEvents = 'auto';
+      if (fading) {
+        const title = el.firstElementChild;
+        requestAnimationFrame(() => requestAnimationFrame(() => (title.style.opacity = '1')));
+      }
     } else {
       el.style.opacity = '0';
       el.style.pointerEvents = 'none';
@@ -811,13 +818,24 @@ class Game {
     }
     this._travel(first ? 'Chainers Expedition' : 'Rolling home…', first ? 'The outpost, beyond the City gate' : '', () => {
       build();
-      if (first && this.meta.isNew) {
-        this.hud.banner('The outpost', 'Pick a camp at the map table');
-      } else if (first && this.meta.migrated) {
-        this.hud.banner('The outpost has changed', 'Rook leads now: pick a camp at the map table');
+      // An expedition left mid-way (a reload, a closed tab) was settled as a give-up when the profile loaded.
+      const left = first && this.meta.abandoned;
+      if (left) {
+        this.meta.abandoned = null;
+        this.lastResult = left;
+        this.panels.show('result', left);
+        return;
+      }
+      // The first arrival's banner waits until the player takes the mouse: the first card would hide it.
+      if (first) {
+        this._liveBanner = this.meta.isNew
+          ? ['The outpost', 'Pick a camp at the map table']
+          : this.meta.migrated
+            ? ['The outpost has changed', 'Rook leads now: pick a camp at the map table']
+            : 'tut';
       }
       this._payouts();
-      this._tutBanner();
+      if (!first) this._tutBanner();
     });
   }
   _keepers(unlocked) {
@@ -983,9 +1001,25 @@ class Game {
   }
   goalText() {
     if (this.mode !== 'outpost') return '';
+    return this._goal().goal;
+  }
+  // The outpost's goal line and its marker: the guided chain first, then wounded that wait for treatment (while a
+  // treatment can start), else the map table.
+  _goal() {
     const tut = this._tutStep();
-    if (tut) return tut.goal;
-    return 'Pick a camp at the map table';
+    if (tut) return tut;
+    const meta = this.meta,
+      waiting = meta.s.wounded.reduce((sum, group) => sum + group.n, 0);
+    if (waiting && meta.unlocked('hospital') && meta.canTreat()) {
+      const due = meta.s.wounded.filter((group) => group.left <= 1).reduce((sum, group) => sum + group.n, 0);
+      return {
+        station: 'hospital',
+        goal: due
+          ? `${waiting} wounded wait at the field hospital: ${due} ${due === 1 ? 'is' : 'are'} lost when your next expedition ends`
+          : `${waiting} wounded wait at the field hospital`,
+      };
+    }
+    return { station: 'map', goal: 'Pick a camp at the map table' };
   }
   // The guided chain after the first expedition: treat the wounded, then put the Relics into the pool.
   _tutStep() {
@@ -996,6 +1030,14 @@ class Game {
         meta.tutDone('hospital');
         meta.save();
         return this._tutStep();
+      }
+      // The first treatment is free (meta.treatFree), so this holds; should it not, the step waits for scrap.
+      if (!meta.canTreat()) {
+        return {
+          station: 'map',
+          goal: 'Win scrap at a camp, then treat your wounded at the field hospital',
+          banner: ['Some of ours came back hurt', 'The field hospital treats them for scrap: win some at a camp'],
+        };
       }
       return {
         station: 'hospital',
@@ -1024,7 +1066,11 @@ class Game {
     const step = this._tutStep();
     if (step && this._tutSaid !== step.station) {
       this._tutSaid = step.station;
-      this.hud.banner(step.banner[0], step.banner[1]);
+      // behind a full-screen panel (the result card going to the hospital) it waits for the panel to close; the
+      // panels drop it when the step is done in the meantime (Panels._tut)
+      const say = () => this.hud.banner(step.banner[0], step.banner[1]);
+      say.tut = true;
+      this.panels.later(say);
     }
   }
   // Payouts of the pool that finished while you were away meet you at the gate.
@@ -1061,7 +1107,8 @@ class Game {
     const offer = (this.offer = meta.offerFor(this.camp)),
       zone = ZONES[offer.zone],
       info = meta.campInfo(this.camp);
-    meta.save();
+    // on record until the wagon is home: a reload or a closed tab now settles it as a give-up (meta.load)
+    meta.setAway(offer, plan);
     this.sfx.play('whoosh');
     this._march(
       'out',
@@ -1178,8 +1225,7 @@ class Game {
     list.length = 0;
     if (this.mode === 'outpost') {
       const stations = this.level.stations,
-        tut = this._tutStep(),
-        station = stations && stations[tut ? tut.station : 'map'];
+        station = stations && stations[this._goal().station];
       if (station) {
         list.push({
           kind: 'goal',
@@ -1350,8 +1396,15 @@ class Game {
     if (showCard !== this._card) {
       this._card = showCard;
       this.panels.lockCard(showCard, !this._played);
-      if (!showCard) {
-        this._played = true;
+    }
+    // The card says "Chainers Expedition" until the player has had the mouse in the world once, "Paused" after.
+    if (inWorld && input.live && !this.panels.open && !this._marching) {
+      this._played = true;
+      if (this._liveBanner) {
+        const said = this._liveBanner;
+        this._liveBanner = null;
+        if (said === 'tut') this._tutBanner();
+        else hud.banner(said[0], said[1]);
       }
     }
     if (step > 0) {
@@ -1408,7 +1461,9 @@ class Game {
     this._tickT = 1;
     const back = this.meta.hospitalTick();
     for (const batch of back) {
-      this.hud.toast(`${batch.n} ${batch.n === 1 ? TROOP_NAMES[batch.type].one : TROOP_NAMES[batch.type].many} back in the ranks`, 'good');
+      const line = `${batch.n} ${batch.n === 1 ? TROOP_NAMES[batch.type].one : TROOP_NAMES[batch.type].many} back in the ranks`;
+      // under a full-screen panel the toast would play unseen: it waits until the panel closes
+      this.panels.later(() => this.hud.toast(line, 'good'));
       this.sfx.play('revive', { vol: 0.6 });
     }
     if (back.length) this.meta.save();

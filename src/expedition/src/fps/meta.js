@@ -85,7 +85,13 @@ var nowSecs = () => Date.now() / 1000;
 
 var campDef = (id) => CAMPS.find((camp) => camp.id === id) || null;
 var campTier = (camp) => clamp(Math.ceil(Math.min(camp.lvl, 8) / 2), 1, 4);
-var campName = (camp) => (camp.kind === 'lair' ? lairName(camp) : CAMP_TIERS[campTier(camp) - 1]);
+// The tier's name and the camp's own place, so two camps of a tier are told apart: "Meadow raiders of Fox Hollow".
+var campName = (camp) =>
+  camp.kind === 'lair'
+    ? lairName(camp)
+    : CAMP_TIERS[campTier(camp) - 1] + (camp.place ? ' of ' + camp.place.replace(/^The /, 'the ') : '');
+// The short name on a map pin: the place alone.
+var campPlace = (camp) => (camp.kind === 'lair' ? lairName(camp) : camp.place || CAMP_TIERS[campTier(camp) - 1]);
 var lairName = (camp) => ({ lair_tusker: 'The Tusker', lair_snapper: 'The Snapper', lair_golem: 'The Shard Golem' })[camp.id] || 'The lair';
 // City's odds: easy from 1.5 x, win from 1 x, risky from 0.75 x, else lose.
 var oddsOf = (squadPower, enemyPower) => {
@@ -95,6 +101,35 @@ var oddsOf = (squadPower, enemyPower) => {
 // City's share of troops wounded (C:4323). `won` is the outcome; the forecast assumes a win when the odds say so.
 var lossShare = (squadPower, enemyPower, won) =>
   won ? clamp(0.3 * Math.pow(enemyPower / Math.max(1, squadPower), 1.6), WOUNDS.min, WOUNDS.max) : WOUNDS.defeat;
+// A share of the troops sent, spread over the types by largest remainders: the total is round(sent x share), as
+// City's forecast, never a type rounded up on its own. (Run's live count and the settlement of a left expedition.)
+var splitWounds = (troops, share) => {
+  const byType = { inf: 0, arc: 0, cav: 0 },
+    sent = {};
+  let total = 0;
+  for (const type of TROOP_ORDER) {
+    sent[type] = (troops && troops[type]) || 0;
+    total += sent[type];
+  }
+  const count = Math.min(total, Math.round(total * share));
+  let left = count;
+  const rest = [];
+  for (const type of TROOP_ORDER) {
+    const exact = sent[type] * share;
+    byType[type] = Math.min(sent[type], Math.floor(exact));
+    left -= byType[type];
+    rest.push({ type: type, frac: exact - Math.floor(exact) });
+  }
+  rest.sort((a, b) => b.frac - a.frac);
+  for (const entry of rest) {
+    if (left <= 0) break;
+    if (byType[entry.type] < sent[entry.type]) {
+      byType[entry.type]++;
+      left--;
+    }
+  }
+  return { count: count - left, byType: byType };
+};
 // A hero's skill level: 1 + stars (City raises it with Gold).
 var skillLevel = (rec) => Math.min(HERO_RULES.maxSkill, 1 + ((rec && rec.stars) || 0));
 // City's hero stats (aJ / heroStats): k = rarity x (1 + 0.1 (level - 1)) x (1 + 0.08 stars).
@@ -122,6 +157,8 @@ class MetaProfile {
     this.isNew = false;
     this.migrated = false;
     this.wiped = false;
+    // an expedition left mid-way (a reload, a closed tab), settled as a defeat on load: the result card's data
+    this.abandoned = null;
   }
   // Every profile in this browser, the converted ones and those still in the old format.
   static listUsers() {
@@ -159,8 +196,46 @@ class MetaProfile {
     this.s = this._defaults(data);
     this.poolSettle();
     this.hospitalTick();
+    // An expedition still out when the page went away is lost: settled as a give-up, so a reload is no way out.
+    if (this.s.away) this.abandoned = this.settleAway();
     if (this.migrated) this.save();
     return this;
+  }
+  // The wagon leaves: the expedition is on record until it comes home (finish clears it).
+  setAway(offer, plan, now = Date.now()) {
+    this.s.away = { camp: offer.camp || offer.id, offer: { ...offer }, plan: plan, t: now };
+    this.save();
+  }
+  // The abandon path of finish(): a defeat with nothing found, 60 % of the troops sent wounded. Returns the result
+  // the result card shows.
+  settleAway() {
+    const away = this.s.away;
+    delete this.s.away;
+    if (!away || !away.offer || !away.plan) {
+      this.save();
+      return null;
+    }
+    const camp = campDef(away.camp),
+      plan = away.plan,
+      wounded = splitWounds(plan.troops, WOUNDS.defeat).byType,
+      result = {
+        won: false,
+        scrap: 0,
+        shard: 0,
+        kills: 0,
+        time: null,
+        level: 1,
+        offer: away.offer,
+        plan: plan,
+        wounded: wounded,
+        haul: 0,
+        info: camp ? this.campInfo(camp.id) : null,
+        stats: { gaveUp: true, left: true, step: null },
+        causes: ['a defeat (the expedition was left)'],
+        forecast: plan.about || 0,
+      };
+    result.bank = this.finish(result);
+    return result;
   }
   save() {
     if (this.wiped) return;
@@ -291,6 +366,15 @@ class MetaProfile {
   }
 
   // ---- Camps ----
+  // The troops a squad must take to this camp.
+  minTroops(id) {
+    const camp = campDef(id);
+    return camp ? CAMP_RULES.minTroops(camp.lvl) : 0;
+  }
+  // City's first win is scripted: 10 fragments of Vela, guaranteed (shown on the camp card while it applies).
+  firstWinGift() {
+    return !this.s.firstCamp && !this.owned('vela') ? { id: 'vela', n: RARITY[HEROES.vela.rarity].frags } : null;
+  }
   campRec(id) {
     return this.s.camps[id] || (this.s.camps[id] = { wins: 0, back: 0 });
   }
@@ -344,6 +428,7 @@ class MetaProfile {
       camp: camp,
       id: camp.id,
       name: campName(camp),
+      place: campPlace(camp),
       level: camp.lvl,
       tier: campTier(camp),
       zone: zone.name,
@@ -588,17 +673,22 @@ class MetaProfile {
       state = this.campState(campId);
     // City's order of reasons (C:6001-6015); the squad-out and mobs-at-the-gate reasons have no case here.
     let why = null;
-    const classes = heroes.map((id) => HEROES[id].cls);
+    const classes = heroes.map((id) => HEROES[id].cls),
+      need = CAMP_RULES.minTroops(camp.lvl);
     if (new Set(classes).size !== classes.length) why = 'One hero of each class in a squad';
     else if (state.state !== 'ready') why = state.why;
     else if (count > cap) why = `This squad takes up to ${cap} troops. Higher hero levels and a bigger muster post raise it`;
     else if (!heroes.length && !count) why = 'Choose who goes';
+    // Power never changes how many bullets a beast takes; it decides who may ride out and how many come home hurt.
+    else if (count < need) why = `A level ${camp.lvl} camp needs at least ${need} troops: heroes alone cannot hold it`;
+    else if (!count && odds.id === 'lose') why = 'Far too strong for heroes alone: take troops along';
     return {
       camp: campId,
       heroes: heroes,
       troops: troops,
       count: count,
       cap: cap,
+      need: need,
       tier: tier,
       power: power,
       enemy: enemy,
@@ -623,25 +713,45 @@ class MetaProfile {
   }
 
   // ---- Field hospital ----
+  // Every patient has a bed of their own: a batch takes as many beds as it has patients, all treated at once.
   bedsUsed() {
     return this.s.treating.reduce((sum, batch) => sum + batch.n, 0);
+  }
+  // The guided chain's treatment is on the house: the first one, while the hospital step is open, so the tutorial
+  // can always be done (a first expedition lost with no scrap still has a patient and nothing to pay with).
+  treatFree() {
+    return this.s.tut === 'hospital' && !this.s.freeTreat;
+  }
+  treatEach(group) {
+    return this.treatFree() ? 0 : HOSPITAL.cost(group.tier);
+  }
+  // How many of a group could be treated now (free beds, scrap), and why not all of them.
+  treatable(group, beds = HOSPITAL.beds - this.bedsUsed(), scrap = this.s.scrap | 0) {
+    const each = this.treatEach(group),
+      afford = each ? Math.floor(scrap / each) : Infinity,
+      take = Math.max(0, Math.min(group.n, beds, afford));
+    return { each: each, take: take, why: beds <= 0 ? 'No free beds' : afford <= 0 ? `${each - scrap} scrap short` : null };
+  }
+  // At least one treatment can start now (a bed is free and the scrap is there).
+  canTreat() {
+    return this.s.wounded.some((group) => this.treatable(group).take > 0);
   }
   // Treat up to n of a wounded group: capped by free beds and by scrap. Returns the batch.
   treat(index, n = Infinity) {
     const group = this.s.wounded[index];
     if (!group) return { ok: false };
-    const free = HOSPITAL.beds - this.bedsUsed(),
-      each = HOSPITAL.cost(group.tier),
-      afford = Math.floor((this.s.scrap | 0) / each),
-      take = Math.min(group.n, n, free, afford);
-    if (free <= 0) return { ok: false, why: 'No free beds' };
-    if (take <= 0) return { ok: false, why: `${each - (this.s.scrap | 0)} scrap short` };
+    const { each, take: can, why } = this.treatable(group),
+      take = Math.min(can, n);
+    if (take <= 0) return { ok: false, why: why };
+    const free = !each;
     this._pay({ scrap: take * each });
     group.n -= take;
     if (group.n <= 0) this.s.wounded.splice(index, 1);
-    const start = Math.max(nowSecs(), ...this.s.treating.map((batch) => batch.t1));
+    const start = nowSecs();
     this.s.treating.push({ type: group.type, tier: group.tier, n: take, t0: start, t1: start + Math.ceil(take * HOSPITAL.secs(group.tier)) });
-    return { ok: true, n: take };
+    // the free treatment is one batch: the next one is paid for
+    if (free) this.s.freeTreat = 1;
+    return { ok: true, n: take, free: free };
   }
   // "Treat N, most urgent first": the groups with the fewest expeditions left go first.
   treatAll() {
@@ -878,6 +988,8 @@ class MetaProfile {
         lostTroops: [],
         firstWin: false,
       };
+    // the wagon is home: the expedition is off the record (a reload no longer settles it)
+    delete save.away;
     save.scrap += loot;
     save.shard += shards;
     save.runs++;
@@ -985,6 +1097,8 @@ export {
   lairName,
   oddsOf,
   lossShare,
+  splitWounds,
+  campPlace,
   heroStats,
   heroPower,
   heroLead,

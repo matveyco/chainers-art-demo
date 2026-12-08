@@ -166,10 +166,14 @@ function startGame(user) {
       return game.level;
     },
   };
-  game.toOutpost(true);
+  // the login card fades out first; the loading title waits for it (Game.loading)
   loginEl.classList.add('out');
+  game.toOutpost(true);
   setTimeout(() => {
     loginEl.style.display = 'none';
   }, 600);
-  setTimeout(() => input.lock(), 120);
+  // not under a card that wants the mouse (the result of an expedition left mid-way)
+  setTimeout(() => {
+    if (!game.panels.open) input.lock();
+  }, 120);
 }

@@ -28,6 +28,8 @@ import {
   HOSPITAL,
   POOL,
   MOBS,
+  WOUNDS,
+  tierK,
 } from './config.js';
 import { campDef } from './meta.js';
 
@@ -38,7 +40,7 @@ import { campDef } from './meta.js';
   Mouse: every control is a button. Keyboard: Esc closes or goes back, Enter confirms, numbers where they help.
 */
 var LOGICAL = [1600, 900];
-var FULL = new Set(['map', 'squad', 'heroes', 'result', 'gunsmith', 'hospital', 'pool', 'muster']);
+var FULL = new Set(['map', 'squad', 'heroes', 'result', 'gunsmith', 'hospital', 'pool', 'muster', 'forge', 'supply']);
 var icon = (name, cls = 'm-ic') => iconImg(name, cls);
 var num = (n) => Math.round(n).toLocaleString('en-US');
 // City's time format: "45s", "3m 20s".
@@ -48,6 +50,11 @@ var fmtTime = (secs) => {
 };
 var fmtClock = (secs) => `${Math.floor(secs / 60)}:${String(Math.floor(secs % 60)).padStart(2, '0')}`;
 var plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+// The Reward Pool's numbers in one format each: mETH to three decimals, a share to one ("1.5%").
+var meth = (eth) => `${(eth * 1000).toFixed(3)} mETH`;
+var pct = (share) => `${(share * 100).toFixed(1)}%`;
+// A troop's flavour line with the carry of the current tier filled in.
+var troopFp = (type, tier) => TROOPS[type].fp.replace('{carry}', Math.round(TROOPS[type].carry * tierK(tier)));
 var troopWord = (type, n) => (type === 'arc' ? (n === 1 ? 'Archer' : 'Archers') : TROOPS[type].name);
 var canAfford = (cost, wallet) => Object.keys(cost || {}).every((kind) => (wallet[kind] || 0) >= cost[kind]);
 var payHtml = (cost, wallet) => {
@@ -109,6 +116,8 @@ class Panels {
     this.open = null;
     this.arg = null;
     this.onPick = null;
+    // banners and toasts held while a full-screen panel covers the HUD, played when it closes
+    this._held = [];
     // per-screen state
     this.sel = null;
     this.pick = null;
@@ -183,13 +192,20 @@ class Panels {
       this.host.classList.remove('mx');
       this.host.innerHTML = '';
       this.g.onPanel(false, relock);
+      const held = this._held.splice(0);
+      for (const fn of held) fn();
     }
+  }
+  // A banner or toast for the HUD: at once, or when the full-screen panel that hides the HUD closes.
+  later(fn) {
+    if (this.open && FULL.has(this.open)) this._held.push(fn);
+    else fn();
   }
   lockCard(show, first = false) {
     this.lock.classList.toggle('hide', !show);
     if (!show || this._lockHtml === first) return;
     this._lockHtml = first;
-    this.lock.innerHTML = `<div class="card"><h2>${first ? 'Chainers Expedition' : 'Paused'}</h2><p>Click to take the mouse and play</p><div class="f-keys">
+    this.lock.innerHTML = `<div class="card"><h2>${first ? 'Chainers Expedition' : 'Paused'}</h2><p>${first ? 'Click to take the mouse and play' : 'Click to take the mouse and play on'}</p><div class="f-keys">
       <span><span class="f-key">W</span><span class="f-key">A</span><span class="f-key">S</span><span class="f-key">D</span> Move</span><span><span class="f-key">Mouse</span> Look \xB7 fire \xB7 aim</span>
       <span>${keyCap('sprint')} Sprint</span><span>${keyCap('jump')} Jump</span><span>${keyCap('crouch')} Crouch \xB7 slide when sprinting</span><span>${keyCap('dash')} Dash</span>
       <span>${keyCap('reload')} Reload</span><span><span class="f-key">1</span><span class="f-key">2</span><span class="f-key">3</span> Guns</span><span>${keyCap('melee')} Rifle butt</span><span>${keyCap('grenade')} Jar grenade</span>
@@ -290,6 +306,25 @@ class Panels {
         return true;
       }
     }
+    if (open === 'forge') {
+      const digit = /^Digit([1-9])$/.exec(code),
+        keys = Object.keys(FORGE_UPGRADES);
+      if (digit && keys[+digit[1] - 1]) {
+        this.act('forge', keys[+digit[1] - 1]);
+        return true;
+      }
+    }
+    if (open === 'supply') {
+      const digit = /^Digit([1-2])$/.exec(code);
+      if (digit) {
+        this.act('supply', ['medkit', 'nade'][+digit[1] - 1]);
+        return true;
+      }
+      if (code === 'Enter') {
+        this.act('supply-fill');
+        return true;
+      }
+    }
     if (open === 'gunsmith') {
       const at = WEAPON_ORDER.indexOf(this.gunSel);
       if (code === 'ArrowDown' || code === 'ArrowUp') {
@@ -350,6 +385,12 @@ class Panels {
       case 'back-map':
         game.sfx.play('close');
         this.show('map', this.sel);
+        break;
+      // a station straight from another screen (the squad sheet's warning, the tutorial's next step)
+      case 'goto':
+        if (!meta.unlocked(arg)) break;
+        game.sfx.play('open');
+        this.show(arg);
         break;
       case 'sq-hero': {
         const id = arg,
@@ -415,12 +456,17 @@ class Panels {
         settle(meta.upgradeMuster(), 'upgrade');
         break;
       // ---- field hospital and pool ----
-      case 'treat':
-        if (settle(meta.treat(+arg), 'heal').ok) this._tut('hospital');
+      // (the redraw inside settle may close the hospital step already, once nobody is left wounded: _tutStep)
+      case 'treat': {
+        const was = meta.s.tut;
+        if (settle(meta.treat(+arg), 'heal').ok) this._tut('hospital', was === 'hospital');
         break;
-      case 'treat-all':
-        if (settle(meta.treatAll(), 'heal').ok) this._tut('hospital');
+      }
+      case 'treat-all': {
+        const was = meta.s.tut;
+        if (settle(meta.treatAll(), 'heal').ok) this._tut('hospital', was === 'hospital');
         break;
+      }
       case 'pool-in':
         if (settle(meta.contribute(), 'coin').ok) {
           game.sfx.play('coins_shower', { vol: 0.6 });
@@ -498,6 +544,15 @@ class Panels {
       case 'supply':
         settle(meta.buySupply(arg));
         break;
+      // Enter at the quartermaster: medkits and grenades up to what you can carry, as the scrap allows
+      case 'supply-fill': {
+        let n = 0;
+        for (const kind of ['medkit', 'nade']) {
+          while (meta.buySupply(kind).ok) n++;
+        }
+        settle(n ? { ok: true } : { ok: false, why: this._supplyWhy() });
+        break;
+      }
       case 'forge':
         settle(meta.buyForge(arg), 'upgrade');
         break;
@@ -521,8 +576,14 @@ class Panels {
             game.run.end(false);
           }
         } else {
+          // the confirm step says what giving up costs: a defeat's wounded and the scrap left behind
           btn.dataset.sure = '1';
-          btn.textContent = 'Really leave? Click again';
+          btn.textContent = 'Give up: click again';
+          const price = this.host.querySelector('#give-up-price');
+          if (price) {
+            price.textContent = this._giveUpPrice();
+            price.classList.remove('hide');
+          }
         }
         break;
       case 'toggle':
@@ -542,13 +603,40 @@ class Panels {
         break;
     }
   }
-  _tut(step) {
+  _tut(step, was = false) {
     const meta = this.g.meta;
-    if (meta.tutDone(step)) {
+    if (meta.tutDone(step) || was) {
       meta.save();
-      const next = this.g._tutStep();
-      this.g.hud.banner(step === 'hospital' ? 'They will be back in the ranks' : 'Your Relics are in the pool', next ? next.goal : 'Every round pays by share. Next: another camp');
+      const next = this.g._tutStep(),
+        title = step === 'hospital' ? 'They will be back in the ranks' : 'Your Relics are in the pool',
+        sub = next ? next.goal : 'Every round pays by share. Next: another camp';
+      // the hospital and the pool cover the HUD: the banner plays when the panel closes (the panel shows the next
+      // step itself, _tutNext); one held banner at a time, the latest
+      this._held = this._held.filter((fn) => !fn.tut);
+      const say = () => this.g.hud.banner(title, sub);
+      say.tut = true;
+      this.later(say);
+      // the hospital shows the next step itself (_tutNext)
+      if (this.open) this.render();
     }
+  }
+  // Inside the hospital (and the pool): the guided chain's next step, with a button straight to it.
+  _tutNext() {
+    const game = this.g,
+      next = game._tutStep();
+    if (!next || next.station === this.open) return '';
+    const station = game.level && game.level.stations && game.level.stations[next.station],
+      name = station ? station.label : next.station === 'pool' ? 'Reward Pool' : 'map table';
+    return `<div class="m-next"><span class="m-cap">Next</span><b>${escapeHtml(next.goal)}</b><button class="m-btn amber" data-act="goto" data-arg="${next.station}">To the ${escapeHtml(name === 'Reward Pool' ? name : name.toLowerCase())}</button></div>`;
+  }
+  // What giving up costs, for the pause sheet's confirm step.
+  _giveUpPrice() {
+    const run = this.g.run;
+    if (!run) return '';
+    const wounded = run._woundCounts(WOUNDS.defeat).count,
+      sent = run.plan ? run.plan.count : 0,
+      lost = Math.round((run.scrap || 0) * (1 - FAIL_KEEP));
+    return `Counts as a defeat: ${sent ? `${wounded} of ${plural(sent, 'troop', 'troops')} wounded` : 'no troops to wound'}, ${Math.round((1 - FAIL_KEEP) * 100)}% of the scrap found lost${lost ? ` (${lost})` : ''}, no Relics. Click again to give up.`;
   }
 
   // ---------------------------------------------------------------- shared pieces
@@ -586,7 +674,7 @@ class Panels {
         const state = meta.campState(camp.id),
           info = meta.campInfo(camp.id),
           odds = meta.plan(camp.id, best).odds,
-          label = state.state === 'empty' ? `Back in ${plural(state.back, 'expedition', 'expeditions')}` : info.name;
+          label = state.state === 'empty' ? `Back in ${plural(state.back, 'expedition', 'expeditions')}` : info.place;
         return `<button class="m-pin ${camp.kind} ${camp.id === first ? 'first' : ''}" data-state="${camp.id === sel ? 'selected' : state.state === 'ready' ? 'ready' : state.state === 'empty' ? 'cleared' : 'locked'}" data-act="map-sel" data-arg="${camp.id}" style="left:${camp.map[0]}%;top:${camp.map[1]}%;--odds:${odds.color}" title="${escapeHtml(info.name)}, level ${camp.lvl}">
           <span class="tile"><i class="strip"></i>${icon(info.icon, 'm-st')}<b class="m-lv">${camp.kind === 'lair' ? 'B' : camp.lvl}</b></span><span class="lbl">${escapeHtml(label)}</span></button>`;
       }).join(''),
@@ -609,7 +697,7 @@ class Panels {
         open = meta.zoneOpen(zoneId);
       return `<div class="land ${zoneId} ${open ? '' : 'locked'}" style="left:${x0}%;width:${x1 - x0}%"><span class="name">${escapeHtml(ZONES[zoneId].name)}</span>${open ? '' : `<span class="why">Locked \xB7 ${escapeHtml(meta.zoneWhy(zoneId))}</span>`}</div>`;
     }).join('');
-    return `<div class="m-screen map-screen">${this._head('Scout Lodge \xB7 map table', 'World map', this._wallet(['err', 'xp', 'scrap']) + escBtn('Close'))}
+    return `<div class="m-screen map-screen">${this._head('Step 1 of 2 \xB7 pick a target at the map table', 'World map', this._wallet(['err', 'xp', 'scrap']) + escBtn('Close'))}
       <div class="m-body">
         <div class="map-sheet m-sheet">${lands}<svg class="trails" viewBox="0 0 1000 750" preserveAspectRatio="none">${trails.join('')}</svg>
           <div class="outpost" style="left:${MAP_OUTPOST[0]}%;top:${MAP_OUTPOST[1]}%">${icon('trail_lodge', 'm-st')}<span>Your outpost</span></div>
@@ -625,14 +713,16 @@ class Panels {
       camp = info.camp,
       job = JOBS[camp.type],
       state = meta.campState(id),
-      plan = meta.plan(id, best);
+      plan = meta.plan(id, best),
+      gift = meta.firstWinGift(),
+      carry = Math.min(info.stash, plan.haulCap);
     const pack = info.pack
       .slice(0, 5)
       .map((p) => `<div class="beast"><span class="ico">${icon(beastIcon(p.kind), 'm-st')}<b>\xD7${p.n}</b></span><span>${escapeHtml(beastName(p.kind))}${p.leader ? ' \xB7 leader' : ''}</span></div>`)
       .join('');
     const foot =
       state.state === 'ready'
-        ? `<div class="odds-line">${oddsTag(plan.odds)}<span>Your best squad at home: <b>${num(plan.power)}</b> against <b>${num(info.power)}</b></span></div>
+        ? `<div class="odds-line">${oddsTag(plan.odds)}<span>Your best squad at home: <b>${num(plan.power)}</b> against <b>${num(info.power)}</b>${plan.need ? ` \xB7 takes ${plan.need}+ troops` : ''}</span></div>
           <button class="m-btn red big" data-act="attack">Attack <span class="m-k">Enter</span></button>
           <div class="keys"><span class="m-k">←</span><span class="m-k">→</span> walk the pins \xB7 <span class="m-k">1</span>–<span class="m-k">8</span> a camp \xB7 <span class="m-k">Esc</span> close</div>`
         : `<div class="m-blocked">${escapeHtml(state.why)}</div>`;
@@ -642,9 +732,9 @@ class Panels {
       <div class="cp-sec"><span class="m-cap ink">The job</span><div class="job">${escapeHtml(job.verb)}</div><div class="steps">${job.steps.map(escapeHtml).join(' \xB7 ')}</div></div>
       <div class="cp-sec"><span class="m-cap ink">The pack</span><div class="pack">${pack}</div></div>
       <div class="cp-sec"><span class="m-cap ink">Possible rewards</span><div class="rewards">
-        <div><span class="k olive">Guaranteed on a win</span><p>${icon('res_err')}<b>+${info.relics}</b> Relics</p><p>${icon('item_book')}<b>+${info.xp}</b> Hero XP</p>${info.shards ? `<p>${icon('pk_shard')}<b>+${info.shards}</b> Shards</p>` : ''}</div>
-        <div><span class="k amber">Up to</span><p>${icon('pk_scrap')}<b>${info.stash}</b> Scrap</p><small>What your squad can carry home</small></div>
-        <div><span class="k navy">Chance</span><p>${icon('item_shard')}<b>${Math.round(info.frag.chance * 100)} %</b></p><small>${plural(info.frag.n, 'hero fragment', 'hero fragments')}${camp.kind === 'lair' ? ' of a hero not yet with you' : camp.type === 'rescue' ? ': the freed Chainer brings them' : ' of a random hero'}</small></div>
+        <div><span class="k olive">Guaranteed on a win</span><p>${icon('res_err')}<b>+${info.relics}</b> Relics</p><p>${icon('item_book')}<b>+${info.xp}</b> Hero XP</p>${info.shards ? `<p>${icon('pk_shard')}<b>+${info.shards}</b> Shards</p>` : ''}${gift ? `<p class="gift">${icon('item_shard')}<b>${escapeHtml(HEROES[gift.id].name)} joins</b></p><small>${gift.n} fragments, on your first win</small>` : ''}</div>
+        <div><span class="k amber">Scrap</span><p>${icon('pk_scrap')}<b>${carry}</b> Scrap</p><small>The camp holds ${info.stash}: your best squad carries ${plan.haulCap}</small></div>
+        <div><span class="k navy">Chance</span><p>${icon('item_shard')}<b>${Math.round(info.frag.chance * 100)}%</b></p><small>${plural(info.frag.n, 'hero fragment', 'hero fragments')}${camp.kind === 'lair' ? ' of a hero not yet with you' : camp.type === 'rescue' ? ': the freed Chainer brings them' : ' of a random hero'}</small></div>
       </div></div>
       <div class="cp-foot">${foot}</div></aside>`;
   }
@@ -660,8 +750,12 @@ class Panels {
     for (const type of TROOP_ORDER) this.pick.troops[type] = Math.min(this.pick.troops[type] || 0, this._troopMax(type));
   }
   _gives(type, n, plan) {
-    if (type === 'inf') return `${n} Infantry = ${plural(Math.floor(n / SUPPORTS.per), 'stand', 'stands')}`;
-    if (type === 'arc') return `${n} ${troopWord('arc', n)} = ${plural(Math.floor(n / SUPPORTS.per), 'volley', 'volleys')}`;
+    // every 5 buy one support; the rest do nothing until 5 more join them, so say how many are over
+    const per = SUPPORTS.per,
+      over = n % per,
+      rest = over ? ` \xB7 ${over} left over: ${per - over} more make ${Math.floor(n / per) ? 'another' : 'one'}` : '';
+    if (type === 'inf') return `${n} Infantry = ${plural(Math.floor(n / per), 'stand', 'stands')}${rest}`;
+    if (type === 'arc') return `${n} ${troopWord('arc', n)} = ${plural(Math.floor(n / per), 'volley', 'volleys')}${rest}`;
     return `${n} Cavalry = +${Math.round(n * TROOPS.cav.carry * (1 + 0.4 * (plan.tier - 1)))} scrap carried${plan.allCav ? ' \xB7 all riders: hold-out 40% shorter' : ''}`;
   }
   _squad() {
@@ -701,7 +795,7 @@ class Panels {
             n = pick.troops[type] || 0,
             max = this._troopMax(type);
           return `<div class="troop-row" data-type="${type}"><span class="ico">${icon(T.icon, 'm-st')}</span>
-            <div class="txt"><div class="nm"><b>${T.name}</b><span class="m-chip navy">TIER ${plan.tier}</span><span class="home">${home} at home</span></div><span>${escapeHtml(T.line)} ${escapeHtml(T.fp)}</span><b class="gives" id="sq-gives-${type}">${this._gives(type, n, plan)}</b></div>
+            <div class="txt"><div class="nm"><b>${T.name}</b><span class="m-chip navy">TIER ${plan.tier}</span><span class="home">${home} at home</span></div><span>${escapeHtml(T.line)} ${escapeHtml(troopFp(type, plan.tier))}</span><b class="gives" id="sq-gives-${type}">${this._gives(type, n, plan)}</b></div>
             <div class="ctl"><div class="r"><button class="sq" data-act="sq-step" data-arg="${type}:-1" aria-label="One less">−</button><input type="range" min="0" max="${home}" value="${n}" data-troop="${type}" aria-label="${T.name} in the squad" ${home ? '' : 'disabled'}><button class="sq" data-act="sq-step" data-arg="${type}:1" aria-label="One more">+</button><b class="n" id="sq-n-${type}">${n}</b></div>
             <div class="r2"><span>0</span><button class="link" data-act="sq-max" data-arg="${type}" id="sq-max-${type}">${n >= max && max > 0 ? 'None' : 'Max'}</button><span id="sq-mx-${type}">${max}</span></div></div></div>`;
         }).join('')
@@ -718,11 +812,20 @@ class Panels {
           <div class="sec-h small"><span class="m-cap">At home</span><span>Click one to swap it into its class slot.</span></div>
           <div class="m-bench">${bench || '<span class="m-dim">Everyone you have is in the squad.</span>'}</div></section>
         <section class="troops-col m-paper"><div class="sec-h"><h2>Troops</h2><div class="cap" id="sq-cap">${this._capHtml(plan)}</div></div>
-          <p class="hint">Higher hero levels and a bigger muster post raise the squad limit.</p>
-          <div class="rows">${rows}</div>
+          <p class="hint">Higher hero levels and a bigger muster post raise the squad limit.${plan.need ? ` A level ${info.level} camp needs at least ${plan.need} troops.` : ''}</p>
+          ${this._dueHtml()}<div class="rows">${rows}</div>
           <div class="duel-box" id="sq-duel">${this._duelHtml(plan)}</div>
           <div class="sq-foot" id="sq-foot">${this._squadFoot(plan)}</div></section>
       </div></div>`;
+  }
+  // Wounded that the end of this expedition will cost, with the way to the hospital (City warns the same way).
+  _dueHtml() {
+    const meta = this.g.meta,
+      due = meta.s.wounded.filter((group) => group.left <= 1);
+    if (!due.length || !meta.unlocked('hospital')) return '';
+    const n = due.reduce((sum, group) => sum + group.n, 0),
+      who = due.map((group) => `${group.n} wounded ${troopWord(group.type, group.n)}`).join(', ');
+    return `<div class="m-due">${icon('clinic', 'm-st')}<div><b>${escapeHtml(who)} ${n === 1 ? 'is' : 'are'} lost when this expedition ends</b><small>Treat them first: the field hospital saves them.</small></div><button class="m-btn red" data-act="goto" data-arg="hospital">To the field hospital</button></div>`;
   }
   _capHtml(plan) {
     return `<b>${plan.count} of ${plan.cap}</b><div class="m-bar ink"><i style="width:${Math.min(100, (plan.count / Math.max(1, plan.cap)) * 100).toFixed(1)}%"></i></div>`;
@@ -731,7 +834,7 @@ class Panels {
     const odds = plan.odds;
     return `${this._duel(plan.power, plan.enemy, 18)}
       <div class="caption">Combat power ${num(plan.power)} against ${num(plan.enemy)} \xB7 <b style="color:${odds.id === 'lose' ? '#8e2010' : odds.id === 'easy' ? '#3f4a12' : odds.id === 'risky' ? '#c8321c' : '#8a520c'}">${escapeHtml(odds.say)}</b>${plan.count ? `, about ${plural(plan.about, 'wounded', 'wounded')}` : ''}</div>
-      <div class="note">Power sets the forecast and your supports, never how many bullets a beast takes. How you fight moves the wounded count: clean play pulls it to the floor.</div>`;
+      <div class="note">Power never changes how many bullets a beast takes. It sets who may ride out (heroes alone cannot take a camp far too strong for them, and harder camps need troops), the wounded and your supports. How you fight moves the wounded count: clean play pulls it to the floor.</div>`;
   }
   _squadFoot(plan) {
     const parts = [];
@@ -839,7 +942,14 @@ class Panels {
       <div class="cols">
         <div><span class="m-cap dim">Status</span><div class="statuses">${statuses.map(([id, name, note]) => `<div class="m-stat ${id === cur ? 'on' : ''}"><i></i><b>${name}</b><span>${note}</span></div>`).join('')}</div></div>
         <div><span class="m-cap dim">Who went</span><div class="m-whos">${heroes || '<span class="m-dim">No heroes</span>'}</div><div class="troops">${troops || '<span class="m-dim">No troops</span>'}</div></div>
-        <div><span class="m-cap dim">The job</span><ol>${m.job.steps.map((step) => `<li>${escapeHtml(step)}</li>`).join('')}</ol>${plan ? `<span class="m-dim">Combat power ${num(plan.power)} against ${num(plan.enemy)} \xB7 ${escapeHtml(plan.odds.say.split(':')[0])}${plan.count ? `, about ${plural(plan.about, 'wounded', 'wounded')}` : ''}</span>` : ''}</div>
+        <div><span class="m-cap dim">The job</span><ol>${m.job.steps.map((step) => `<li>${escapeHtml(step)}</li>`).join('')}</ol>${
+          // on the way home the outcome replaces the forecast
+          back && result
+            ? `<span class="m-dim">${result.won ? 'Camp cleared' : 'Beaten back'} \xB7 ${result.bank.woundedN ? plural(result.bank.woundedN, 'wounded', 'wounded') : 'nobody wounded'}${plan && plan.count ? ` \xB7 forecast was about ${result.forecast}` : ''}</span>`
+            : plan
+              ? `<span class="m-dim">Combat power ${num(plan.power)} against ${num(plan.enemy)} \xB7 ${escapeHtml(plan.odds.say.split(':')[0])}${plan.count ? `, about ${plural(plan.about, 'wounded', 'wounded')}` : ''}</span>`
+              : ''
+        }</div>
       </div>
       <div class="load"><span>${m.built ? (back ? 'Home' : `${escapeHtml(m.zone.name)} is ready`) + ` \xB7 <span class="m-k">Space</span> ${back ? 'to the gate' : 'to ride in'}` : `Building ${back ? 'the outpost' : escapeHtml(m.zone.name)}…`}</span><div class="m-bar amber"><i style="width:${m.built ? 100 : 35 + 50 * Math.min(1, m.t / 1.2)}%"></i></div><span class="tip">${escapeHtml(tip)}</span></div>
     </div>`;
@@ -860,14 +970,14 @@ class Panels {
       loot = won
         ? [
             ['res_err', bank.relics, 'Relics', 'for the Reward Pool', '+'],
-            ['item_book', bank.xp, 'Hero XP', 'shared by all heroes', '+'],
+            ['item_book', bank.xp, 'Hero XP', 'spend it at the hero hall', '+'],
             ['pk_scrap', bank.haul, 'Scrap carried', `of ${bank.stash}, the squad carries ${bank.haulCap}`, '+'],
             ['pk_scrap', bank.loot, 'Scrap found', 'picked up in the field', '+'],
           ].concat(bank.shards ? [['pk_shard', bank.shards, 'Shards', 'found and paid', '+']] : [])
         : [
             ['res_err', 0, 'Relics', 'only on a win', ''],
             ['item_book', 0, 'Hero XP', 'only on a win', ''],
-            ['pk_scrap', bank.loot, 'Scrap found', `${Math.round(FAIL_KEEP * 100)}% kept of ${num(bank.loot + bank.lost)} found`, '+'],
+            ['pk_scrap', bank.loot, 'Scrap found', st.left ? 'nothing came home' : `${Math.round(FAIL_KEEP * 100)}% kept of ${num(bank.loot + bank.lost)} found`, '+'],
           ],
       tiles = loot
         .map(([ic, n, name, note, sign]) => `<div class="tile">${icon(ic, 'm-st')}<b class="cnt" data-to="${n}" data-sign="${sign}">${sign}${num(n)}</b><span>${name}</span><small>${escapeHtml(note)}</small></div>`)
@@ -878,7 +988,7 @@ class Panels {
             .map((f) => {
               const def = HEROES[f.id],
                 need = RARITY[def.rarity].frags;
-              return `<div class="strip navy">${icon('item_shard', 'm-st')}<div><b>+${plural(f.n, 'fragment', 'fragments')} of ${escapeHtml(def.name)}</b><small>${f.joined ? `${escapeHtml(def.name)} joins you! Find her at the hero hall`.replace('her at', def.name === 'Rook' || def.name === 'Brann' || def.name === 'Tor' ? 'him at' : 'her at') : f.why === 'first' ? 'The first camp always has them' : `${f.have} of ${need} \xB7 ${f.why === 'lair' ? 'the lair’s keeper had them' : `the ${Math.round(info.frag.chance * 100)} % chance came up`}`}</small></div>${nextHero ? `<span class="aside">${bank.xp} Hero XP: enough to raise ${escapeHtml(HEROES[nextHero].name)} a level</span>` : ''}</div>`;
+              return `<div class="strip navy">${icon('item_shard', 'm-st')}<div><b>+${plural(f.n, 'fragment', 'fragments')} of ${escapeHtml(def.name)}</b><small>${f.joined ? `${escapeHtml(def.name)} joins you! Find her at the hero hall`.replace('her at', def.name === 'Rook' || def.name === 'Brann' || def.name === 'Tor' ? 'him at' : 'her at') : f.why === 'first' ? 'The first camp always has them' : `${f.have} of ${need} \xB7 ${f.why === 'lair' ? 'the lair’s keeper had them' : `the ${Math.round(info.frag.chance * 100)}% chance came up`}`}</small></div>${nextHero ? `<span class="aside">${bank.xp} Hero XP: enough to raise ${escapeHtml(HEROES[nextHero].name)} a level</span>` : ''}</div>`;
             })
             .join('')
         : won
@@ -887,22 +997,22 @@ class Panels {
             : nextHero
               ? `<div class="strip navy">${icon('item_book', 'm-st')}<div><b>+${bank.xp} Hero XP</b><small>Enough to raise ${escapeHtml(HEROES[nextHero].name)} a level at the hero hall</small></div></div>`
               : ''
-          : `<div class="strip dark">${icon('chainer_bust', 'm-st')}<div><b>No Relics, no Hero XP, no fragments</b><small>Heroes are never hurt on an expedition. The camp still stands.</small></div></div>`,
+          : `<div class="strip dark">${icon('chainer_bust', 'm-st')}<div><b>No Relics, no Hero XP, no fragments</b><small>Heroes are never wounded: the troops take the hits. The camp still stands.</small></div></div>`,
       causes = result.causes && result.causes.length ? result.causes.join(', ') : won ? 'a clean fight' : '',
       wounded = bank.woundedN
         ? `<div class="wounded">${icon(TROOPS[woundedTypes[0]].icon, 'm-st')}<div><b>Wounded: ${woundedLine}.</b><span>The field hospital can save them before your next two expeditions end.${won ? '' : ' A defeat wounds 6 in 10 of every troop type.'}</span><small>Forecast was about ${result.forecast}${causes ? ' \xB7 ' + escapeHtml(causes) : ''}</small></div></div>`
-        : `<div class="nothing">No troops were lost.${plan && plan.count ? ` <small>Forecast was about ${result.forecast} \xB7 ${escapeHtml(causes)}</small>` : ''}</div>`,
+        : `<div class="nothing">Nobody wounded.${plan && plan.count ? ` <small>Forecast was about ${result.forecast} \xB7 ${escapeHtml(causes)}</small>` : ''}</div>`,
       lostLine = bank.lostTroops.length
         ? `<div class="nothing warn">${bank.lostTroops.map((g) => `${g.n} wounded ${troopWord(g.type, g.n)}`).join(', ')} ${bank.lostTroops.reduce((s, g) => s + g.n, 0) === 1 ? 'was' : 'were'} lost: nobody treated them in time.</div>`
         : '',
-      acc = st.shots ? `${Math.round((st.hits / st.shots) * 100)} %` : '–',
+      acc = st.shots ? `${Math.round((st.hits / st.shots) * 100)}%` : '–',
       stats = [
         [num(result.kills), 'Kills'],
         [acc, 'Accuracy'],
         [num(st.headHits || 0), 'Headshots'],
         [num(st.weakHits || 0), 'Hits on weak spots'],
         [num(st.dmg || 0), 'Damage dealt'],
-        [fmtClock(result.time), 'Time'],
+        [result.time == null ? '–' : fmtClock(result.time), 'Time'],
         [st.standsTotal ? `${st.standsUsed} of ${st.standsTotal}` : '–', 'Stands used'],
         [st.bestCombo ? `\xD7${st.bestCombo}` : '–', 'Best squad streak'],
       ]
@@ -911,13 +1021,15 @@ class Panels {
       perks = Object.entries(st.perks || {})
         .map(([id, n]) => `${PERKS[id] ? PERKS[id].name : id}${n > 1 ? ' \xD7' + n : ''}`)
         .join(', '),
-      sub = `${escapeHtml(info.name)} \xB7 ${escapeHtml(info.zone)} \xB7 Level ${info.level} \xB7 ${escapeHtml(job.verb)} \xB7 ${fmtClock(result.time)}${won ? '' : ` \xB7 ${st.gaveUp ? 'you gave up at' : 'you fell at'} “${escapeHtml(st.step || '')}”`}`,
+      sub = st.left
+        ? `${escapeHtml(info.name)} \xB7 ${escapeHtml(info.zone)} \xB7 Level ${info.level} \xB7 the expedition was left before it came home: it counts as giving up`
+        : `${escapeHtml(info.name)} \xB7 ${escapeHtml(info.zone)} \xB7 Level ${info.level} \xB7 ${escapeHtml(job.verb)} \xB7 ${fmtClock(result.time)}${won ? '' : ` \xB7 ${st.gaveUp ? 'you gave up at' : 'you fell at'} “${escapeHtml(st.step || '')}”`}`,
       unlocks = (bank.unlocks || []).map((u) => `<div class="nothing ok">${escapeHtml(u.say)}</div>`).join('') +
         (bank.zoneOpened ? `<div class="nothing ok">A new land is open: ${escapeHtml(ZONES[bank.zoneOpened].name)}.</div>` : '');
     return `<div class="m-screen result-screen" data-outcome="${won ? 'win' : 'loss'}"><div class="card m-paper">
       <div class="band">${icon(won ? 'item_chest_open' : info.icon, 'm-st')}<div><span class="m-cap">Expedition ${meta.s.runs} \xB7 ${won ? 'home safe' : 'carried home'}</span><h1>${won ? 'Camp cleared!' : 'Beaten back'}</h1><span class="sub">${sub}</span></div></div>
       <div class="cols"><div class="main">
-        <div class="duel-wrap">${plan ? this._duel(plan.power, plan.enemy) : ''}<span class="caption">${plan ? `Combat power ${num(plan.power)} against ${num(plan.enemy)}${!won && plan.odds.id === 'risky' ? ` \xB7 <b class="red">Just short</b>: add troops or raise a hero` : ''}` : ''}</span></div>
+        <div class="duel-wrap">${plan ? this._duel(plan.power, plan.enemy) : ''}<span class="caption">${plan ? `Combat power ${num(plan.power)} against ${num(plan.enemy)}${!won && plan.odds.id === 'risky' ? ` \xB7 <b class="red">Just short</b>: add troops or raise a hero` : !won && plan.odds.id === 'lose' ? ` \xB7 <b class="red">Far too strong</b>: the troops paid for it. Bring more, or raise your heroes` : ''}` : ''}</span></div>
         <div><span class="m-cap ink">Brought home</span><div class="m-loot">${tiles}</div></div>
         ${frags}${wounded}${lostLine}${unlocks}
       </div><div class="side"><span class="m-cap ink">The fight</span><div class="stats">${stats}</div><span class="note">${st.volleyKills ? `Volley kills: ${st.volleyKills}. ` : ''}${perks ? `Perks taken: ${escapeHtml(perks)}.` : 'No perks taken.'}</span></div></div>
@@ -988,7 +1100,7 @@ class Panels {
             })
             .join('');
         return `<div class="mrow"><span class="ico">${icon(T.icon, 'm-st')}</span><div class="txt"><div class="nm"><b>${T.name}</b><span class="m-chip navy">TIER ${tier}</span><span class="m-k">${i + 1}</span></div>
-          <span>${escapeHtml(T.line)} ${escapeHtml(T.fp)}</span><small>${s.troops[type]} at home${wounded ? ` \xB7 ${wounded} wounded` : ''} \xB7 keeps ${meta.keep()} \xB7 power ${Math.round(T.power * (1 + 0.4 * (tier - 1)) * 10) / 10} each \xB7 carries ${Math.round(T.carry * (1 + 0.4 * (tier - 1)))}</small></div><div class="btns">${btns}</div></div>`;
+          <span>${escapeHtml(T.line)} ${escapeHtml(troopFp(type, tier))}</span><small>${s.troops[type]} at home${wounded ? ` \xB7 ${wounded} wounded` : ''} \xB7 keeps ${meta.keep()} \xB7 power ${Math.round(T.power * (1 + 0.4 * (tier - 1)) * 10) / 10} each \xB7 carries ${Math.round(T.carry * (1 + 0.4 * (tier - 1)))}</small></div><div class="btns">${btns}</div></div>`;
       }).join('');
     return `<div class="m-screen sheet-screen">${this._head('Outpost station', 'Muster post', this._wallet(['scrap', 'shard']) + escBtn('Close'))}
       <div class="m-paper solo"><div class="band">${icon('barracks', 'm-st')}<div><b>Level ${s.muster} of ${MUSTER.max}</b><span>Every troop is tier ${tier} \xB7 squad limit ${MUSTER.capBase} + ${MUSTER.capPerLevel * s.muster} + your heroes’ levels</span></div></div>
@@ -1003,48 +1115,62 @@ class Panels {
       now = Date.now() / 1000,
       used = meta.bedsUsed(),
       free = HOSPITAL.beds - used,
+      gratis = meta.treatFree(),
       beds = Array.from({ length: HOSPITAL.beds }, (_, i) => `<i class="${i < used ? 'on' : ''}"></i>`).join(''),
+      // every patient has a bed: a batch is treated at once (a save from before may still hold a queued one)
       treating = s.treating
         .map((b) => {
           const k = clamp((now - b.t0) / Math.max(0.1, b.t1 - b.t0), 0, 1);
-          return `<div class="trow">${icon(TROOPS[b.type].icon, 'm-st')}<div><b>${b.n} ${troopWord(b.type, b.n)} \xB7 Tier ${b.tier}</b><small>${now < b.t0 ? 'Waiting for a bed' : `Back in the ranks in ${fmtTime(b.t1 - now)}`}</small></div><div class="m-bar ok"><i style="width:${(k * 100).toFixed(1)}%"></i></div></div>`;
+          return `<div class="trow">${icon(TROOPS[b.type].icon, 'm-st')}<div><b>${b.n} ${troopWord(b.type, b.n)} \xB7 Tier ${b.tier}</b><small>${now < b.t0 ? `In line \xB7 starts in ${fmtTime(b.t0 - now)}` : `Back in the ranks in ${fmtTime(b.t1 - now)}`}</small></div><div class="m-bar ok"><i style="width:${(k * 100).toFixed(1)}%"></i></div></div>`;
         })
         .join(''),
       order = s.wounded.map((g, i) => [g, i]).sort((a, b) => a[0].left - b[0].left),
       groups = order
         .map(([g, i]) => {
-          const each = HOSPITAL.cost(g.tier),
-            afford = Math.floor((s.scrap | 0) / each),
-            take = Math.min(g.n, Math.max(0, free), afford),
-            why = free <= 0 ? 'No free beds' : afford <= 0 ? `${each - (s.scrap | 0)} scrap short` : take < g.n ? (free < g.n && free <= afford ? `Only ${plural(free, 'bed', 'beds')} free` : `Scrap for ${take}`) : '';
+          const { each, take, why: none } = meta.treatable(g, free),
+            why = none || (take < g.n ? (free < g.n ? `Only ${plural(free, 'bed', 'beds')} free` : `Scrap for ${take}`) : ''),
+            n = take || g.n;
           return `<div class="wgroup" data-urgent="${g.left <= 1 ? 1 : 0}">${icon(TROOPS[g.type].icon, 'm-st')}<div><b>${g.n} ${troopWord(g.type, g.n)} \xB7 Tier ${g.tier}</b>
             <div class="left"><span class="pips">${Array.from({ length: HOSPITAL.keep }, (_, j) => `<i class="${j < g.left ? (g.left <= 1 ? 'red' : 'on') : ''}"></i>`).join('')}</span><span>${g.left <= 1 ? 'Lost when your next expedition ends' : `Lost when your next ${g.left} expeditions end`}</span></div>
-            <small>${each} scrap and ${HOSPITAL.secs(g.tier)} s each</small></div>
-            <div class="act"><button class="m-btn navy ${take > 0 ? '' : 'off'}" data-act="treat" data-arg="${i}" data-why="${escapeHtml(why)}">Treat ${take || g.n} <span class="m-pay"><span>${icon('pk_scrap')}${(take || g.n) * each}</span></span></button><span class="why">${escapeHtml(why)}</span></div></div>`;
+            <small>${gratis ? 'Your first treatment is free' : `${each} scrap`} \xB7 ${HOSPITAL.secs(g.tier)} s each</small></div>
+            <div class="act"><button class="m-btn navy ${take > 0 ? '' : 'off'}" data-act="treat" data-arg="${i}" data-why="${escapeHtml(why)}">Treat ${n} ${payHtml(each ? { scrap: n * HOSPITAL.cost(g.tier) } : {}, take > 0 ? null : s)}</button><span class="why">${escapeHtml(why)}</span></div></div>`;
         })
         .join(''),
       totalWounded = s.wounded.reduce((sum, g) => sum + g.n, 0),
-      allCost = (() => {
+      // "Treat all" as treatAll() does it: most urgent first, while beds and scrap last (the free treatment is the
+      // first group only)
+      all = (() => {
         let bedsLeft = free,
           scrap = s.scrap | 0,
           n = 0,
-          cost = 0;
+          cost = 0,
+          full = 0,
+          first = true;
         for (const [g] of order) {
-          const each = HOSPITAL.cost(g.tier),
-            take = Math.min(g.n, bedsLeft, Math.floor(scrap / each));
+          const each = first && gratis ? 0 : HOSPITAL.cost(g.tier),
+            take = Math.max(0, Math.min(g.n, bedsLeft, each ? Math.floor(scrap / each) : Infinity));
+          full += g.n * HOSPITAL.cost(g.tier);
           n += take;
           cost += take * each;
           bedsLeft -= take;
           scrap -= take * each;
+          if (take) first = false;
         }
-        return { n, cost };
-      })();
+        return { n, cost, full };
+      })(),
+      // nothing affordable: the button shows the real price of treating them all, in red, and what is missing
+      allBtn = !totalWounded
+        ? ''
+        : all.n
+          ? `<button class="m-btn olive big" data-act="treat-all">Treat ${all.n < totalWounded ? `${all.n} of ${totalWounded}` : all.n}, most urgent first ${payHtml(all.cost ? { scrap: all.cost } : {}, null)} <span class="m-k">Enter</span></button>`
+          : `<button class="m-btn olive big off" data-act="treat-all" data-why="${free <= 0 ? 'No free beds' : `${all.full - (s.scrap | 0)} scrap short`}">Treat ${totalWounded}, most urgent first ${payHtml({ scrap: all.full }, s)} <span class="m-k">Enter</span></button>`;
     return `<div class="m-screen sheet-screen"><div class="m-paper solo hospital">
       <div class="dband">${icon('clinic', 'm-st')}<div><span class="m-cap">Outpost station</span><h1>Field hospital</h1></div><div class="beds"><b>${used} of ${HOSPITAL.beds} beds in use</b><span>${beds}</span></div>${escBtn('Close')}</div>
+      ${this._tutNext()}
       <div class="m-scroll">${treating ? `<section><span class="m-cap ink">Being treated</span>${treating}</section>` : ''}
       <section><div class="sh"><span class="m-cap ink">Wounded troops</span><span>saved if treated in time</span></div>${groups || '<div class="m-empty">Nobody is wounded.</div>'}</section></div>
-      <div class="foot"><div><b>Wounded troops are lost for good if nobody treats them in time.</b><small>Heroes are never wounded. You hold ${num(s.scrap | 0)} scrap.</small></div>
-        ${totalWounded ? `<button class="m-btn olive big ${allCost.n ? '' : 'off'}" data-act="treat-all" data-why="${free <= 0 ? 'No free beds' : 'Not enough scrap'}">Treat ${allCost.n || totalWounded}, most urgent first <span class="m-pay"><span>${icon('pk_scrap')}${allCost.cost}</span></span> <span class="m-k">Enter</span></button>` : ''}</div>
+      <div class="foot"><div><b>Wounded troops are lost for good if nobody treats them in time.</b><small>Heroes are never wounded. You hold ${num(s.scrap | 0)} scrap.${gratis ? ' Your first treatment is on the house.' : ''}</small></div>
+        ${allBtn}</div>
     </div></div>`;
   }
 
@@ -1060,17 +1186,17 @@ class Panels {
       mineRow = table.some((r) => r.me) ? '' : `<div class="tr me"><span>You</span><b>${info.mine}</b></div>`,
       paid = s.pool.hist
         .slice(0, 4)
-        .map((p) => `<div class="paid"><b>+${(p.eth * 1000).toFixed(3)} mETH</b><small>${p.relics} Relics \xB7 ${Math.max(1, Math.round(p.share * 100))}% share</small></div>`)
+        .map((p) => `<div class="paid"><b>+${meth(p.eth)}</b><small>${p.relics} Relics \xB7 ${pct(p.share)} share</small></div>`)
         .join('');
     return `<div class="m-screen sheet-screen"><div class="m-paper solo pool">
-      <div class="dband navy">${icon('pool_shrine', 'm-st')}<div><span class="m-cap">Outpost station</span><h1>Reward Pool</h1></div><span class="eth">${icon('item_eth')}<b>${(s.pool.earned * 1000).toFixed(2)} mETH</b></span>${escBtn('Close')}</div>
+      <div class="dband navy">${icon('pool_shrine', 'm-st')}<div><span class="m-cap">Outpost station</span><h1>Reward Pool</h1></div><span class="eth">${icon('item_eth')}<b>${meth(s.pool.earned)}</b></span>${escBtn('Close')}</div>
       <p class="intro">Everyone pools Relics. Every round the pool pays ETH by share.</p>
       <div class="round"><div class="m-ring" style="--p:${ring}%"><div><b>${fmtTime(info.left)}</b><span>to payout</span></div></div>
-        <div class="mine"><p>${icon('res_err')}<b>${info.mine} Relics of yours are in</b></p><p class="share"><b>${(info.share * 100).toFixed(1)} % share</b><span>about ${info.meth.toFixed(2)} mETH</span></p>
+        <div class="mine"><p>${icon('res_err')}<b>${info.mine} Relics of yours are in</b></p><p class="share"><b>${pct(info.share)} share</b><span>about ${meth(info.meth / 1000)}</span></p>
           <small>The others keep putting Relics in until the round ends, so your share usually shrinks a little.</small>
           <button class="m-btn navy big ${info.held ? '' : 'off'}" data-act="pool-in" data-why="No Relics. Win them on expeditions">${info.held ? `Put in ${info.held} Relics ${icon('res_err')} <span class="m-k">Enter</span>` : 'No Relics. Win them on expeditions'}</button></div></div>
-      <div class="tables"><div><span class="m-cap ink">This round</span>${table.map((r) => `<div class="tr ${r.me ? 'me' : ''}"><span>${escapeHtml(r.name)}</span><b>${r.n}</b></div>`).join('')}${mineRow}<small>${POOL.players} players \xB7 ${info.total} Relics so far</small></div>
-        <div><span class="m-cap ink">Paid to you</span>${paid || '<small>Nothing yet: the first payout comes when a round with your Relics ends.</small>'}<small>${(s.pool.earned * 1000).toFixed(3)} mETH paid to you so far</small></div></div>
+      <div class="tables"><div><span class="m-cap ink">This round</span>${table.map((r) => `<div class="tr ${r.me ? 'me' : ''}"><span>${escapeHtml(r.name)}</span><b>${r.n}</b></div>`).join('')}${mineRow}<small>${POOL.players + 1} players, you included \xB7 ${info.total} Relics so far</small></div>
+        <div><span class="m-cap ink">Paid to you</span>${paid || '<small>Nothing yet: the first payout comes when a round with your Relics ends.</small>'}<small>${meth(s.pool.earned)} paid to you so far</small></div></div>
       <div class="disclaimer">${icon('item_eth')}<b>${escapeHtml(POOL.say)}</b></div>
     </div></div>`;
   }
@@ -1079,7 +1205,7 @@ class Panels {
       paid = meta.s.pool.paid,
       eth = paid.reduce((sum, p) => sum + p.eth, 0),
       last = paid[paid.length - 1] || { share: 0 };
-    return `<div class="f-sheet narrow payout"><h2>The pool paid out</h2><p class="big">+${(eth * 1000).toFixed(3)} mETH</p><p>Your share ${paid.length > 1 ? `in ${paid.length} rounds` : 'this round'}: ${Math.max(1, Math.round(last.share * 100))}%</p>
+    return `<div class="f-sheet narrow payout"><h2>The pool paid out</h2><p class="big">+${meth(eth)}</p><p>${paid.length > 1 ? `Your share in the last of ${paid.length} rounds` : 'Your share this round'}: ${pct(last.share)} of ${meth(POOL.pays)}</p>
       <div class="disclaimer">${escapeHtml(POOL.say)}</div><div class="f-foot"><span class="grow"></span><button class="m-btn olive" data-act="payout-ok">Continue <span class="m-k">Enter</span></button></div></div>`;
   }
 
@@ -1194,29 +1320,44 @@ class Panels {
       </div></div>`;
   }
 
-  // ---------------------------------------------------------------- small sheets (restyled by menus.css)
+  // ---------------------------------------------------------------- quartermaster and shard forge
+  // Full screens in field paper, like the muster post: a band, one row per item, digits to buy.
+  _supplyWhy() {
+    const meta = this.g.meta,
+      s = meta.s;
+    return ['medkit', 'nade'].every((kind) => (kind === 'medkit' ? s.medkits : s.nades) >= meta.carry(kind)) ? 'Your pockets are full' : 'Not enough scrap';
+  }
   _supply() {
     const meta = this.g.meta,
       save = meta.s,
-      row = (kind, have) => {
+      row = (kind, have, i) => {
         const item = SUPPLIES[kind],
           full = have >= meta.carry(kind);
-        return `<div class="f-item sm">${iconImg(item.icon, '')}<div><h4>${item.name}</h4><p>${item.text} \xB7 carrying ${have} of ${meta.carry(kind)}</p></div><div class="act">${full ? '<div class="f-why" style="color:var(--olive)">Pockets full</div>' : `${payHtml(item.cost, save)}<button class="m-btn navy ${canAfford(item.cost, save) ? '' : 'off'}" data-act="supply" data-arg="${kind}" data-why="Not enough scrap">Buy</button>`}</div></div>`;
+        return `<div class="mrow">${`<span class="ico">${icon(item.icon, 'm-st')}</span>`}<div class="txt"><div class="nm"><b>${escapeHtml(item.name)}</b><span class="m-k">${i + 1}</span></div><span>${escapeHtml(item.text)}</span><small>Carrying ${have} of ${meta.carry(kind)}</small></div>
+          <div class="btns">${full ? '<span class="m-chip olive">Pockets full</span>' : `<button class="m-btn navy ${canAfford(item.cost, save) ? '' : 'off'}" data-act="supply" data-arg="${kind}" data-why="${shortfall(item.cost, save)} short">Buy one ${payHtml(item.cost, save)}</button>`}</div></div>`;
       };
-    return `<div class="f-sheet narrow">${escBtn('Close')}${this._wallet(['scrap'])}<h2>Quartermaster</h2><p>What you do not use comes home with you.</p><div class="f-list">${row('medkit', save.medkits)}${row('nade', save.nades)}</div></div>`;
+    return `<div class="m-screen sheet-screen">${this._head('Outpost station', 'Quartermaster', this._wallet(['scrap']) + escBtn('Close'))}
+      <div class="m-paper solo"><div class="band">${icon('pk_medkit', 'm-st')}<div><b>Supplies for the field</b><span>What you do not use comes home with you. The shard forge lets you carry more.</span></div></div>
+      <div class="m-scroll">${row('medkit', save.medkits, 0)}${row('nade', save.nades, 1)}</div>
+      <div class="foot"><span><span class="m-k">1</span> <span class="m-k">2</span> buy one \xB7 <span class="m-k">Esc</span> close</span><button class="m-btn olive" data-act="supply-fill">Fill your pockets <span class="m-k">Enter</span></button></div></div></div>`;
   }
   _forge() {
     const meta = this.g.meta,
       save = meta.s,
-      rows = Object.keys(FORGE_UPGRADES)
-        .map((key) => {
+      keys = Object.keys(FORGE_UPGRADES),
+      rows = keys
+        .map((key, i) => {
           const upgrade = FORGE_UPGRADES[key],
             level = save.forge[key] || 0,
             cost = meta.forgeCost(key);
-          return `<div class="f-item sm">${iconImg(upgrade.icon, '')}<div><h4>${upgrade.name}</h4><p>${upgrade.text}</p><div class="m-lv">${Array.from({ length: upgrade.max }, (_, i) => `<i class="${i < level ? 'on' : ''}"></i>`).join('')}</div></div><div class="act">${cost ? `${payHtml(cost, save)}<button class="m-btn navy ${canAfford(cost, save) ? '' : 'off'}" data-act="forge" data-arg="${key}" data-why="${shortfall(cost, save)} short">Forge</button>` : '<div class="f-why" style="color:var(--olive)">Finished</div>'}</div></div>`;
+          return `<div class="mrow"><span class="ico">${icon(upgrade.icon, 'm-st')}</span><div class="txt"><div class="nm"><b>${escapeHtml(upgrade.name)}</b><span class="m-pips">${Array.from({ length: upgrade.max }, (_, j) => `<i class="${j < level ? 'on' : ''}"></i>`).join('')}</span><span class="m-k">${i + 1}</span></div><span>${escapeHtml(upgrade.text)}</span><small>Level ${level} of ${upgrade.max}</small></div>
+            <div class="btns">${cost ? `<button class="m-btn navy ${canAfford(cost, save) ? '' : 'off'}" data-act="forge" data-arg="${key}" data-why="${shortfall(cost, save)} short">Forge ${payHtml(cost, save)}</button>` : '<span class="m-chip olive">Finished</span>'}</div></div>`;
         })
         .join('');
-    return `<div class="f-sheet">${escBtn('Close')}${this._wallet(['scrap', 'shard'])}<h2>Shard forge</h2><p>Shards make you tougher for good. They come from elites, monsters and hard camps.</p><div class="f-list">${rows}</div></div>`;
+    return `<div class="m-screen sheet-screen">${this._head('Outpost station', 'Shard forge', this._wallet(['scrap', 'shard']) + escBtn('Close'))}
+      <div class="m-paper solo compact"><div class="band">${icon('res_crystal', 'm-st')}<div><b>Tougher for good</b><span>Scrap pays for every piece; the better ones take shards too. Shards come from elites, lairs and hard camps.</span></div></div>
+      <div class="m-scroll">${rows}</div>
+      <div class="foot"><span><span class="m-k">1</span>–<span class="m-k">${keys.length}</span> forge a piece \xB7 <span class="m-k">Esc</span> close</span></div></div></div>`;
   }
   _perk(arg) {
     const run = this.g.run,
@@ -1238,7 +1379,8 @@ class Panels {
       <span>Field of view</span><input type="range" min="60" max="95" step="1" value="${settings.fov}" data-set="fov"><b>${settings.fov}</b></div>
       <div class="f-foot" style="justify-content:flex-start;flex-wrap:wrap"><button class="m-btn ink-ghost" data-act="toggle" data-arg="sfx">Sound: ${settings.sfx ? 'on' : 'off'}</button><button class="m-btn ink-ghost" data-act="toggle" data-arg="music">Music: ${settings.music ? 'on' : 'off'}</button><button class="m-btn ink-ghost" data-act="toggle" data-arg="post">Effects: ${settings.post !== false ? 'full' : 'light'}</button><button class="m-btn ink-ghost" data-act="toggle" data-arg="tabToggle">Tab map: ${settings.tabToggle ? 'toggle' : 'hold'}</button><button class="m-btn ink-ghost" data-act="toggle" data-arg="hideNumbers">Damage numbers: ${settings.hideNumbers ? 'off' : 'on'}</button></div>
       <div class="f-foot">${run ? '<button class="m-btn ink-ghost" data-act="abandon">Give up the expedition</button>' : '<button class="m-btn ink-ghost" data-act="wipe">Start over</button>'}<span class="grow"></span><button class="m-btn olive" data-act="resume">Back to it</button></div>
-      <p class="m-dim">Progress is saved in this browser.</p></div>`;
+      ${run ? '<p class="m-price hide" id="give-up-price"></p>' : ''}
+      <p class="m-dim">Progress is saved in this browser.${run ? ' Leaving the page mid-expedition counts as giving up.' : ''}</p></div>`;
   }
 }
 export { Panels, fmtTime };

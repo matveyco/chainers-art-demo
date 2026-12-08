@@ -1793,20 +1793,24 @@ var CAMP_RULES = {
   // one-way leg of the march in seconds before the cavalry and Brann (City: 12 + 1.6 per tile; here by level)
   leg: (level) => Math.round(4 + 1.2 * level),
   legMin: 6,
+  // Troops a squad must take along (the heroes alone cannot hold a beast camp past the first three): none up to
+  // level 3, then two per level. Camps 1-3 stay open to heroes alone, so a squad can always ride out.
+  minTroops: (level) => Math.max(0, 2 * (level - 3)),
 };
 // The map table: eight camps, one of each level, and three boss lairs. `map` = position on the paper sheet in %.
 // `threat` maps the camp level onto the mission generator (zone + threat + seed), which stays as it was.
+// `place` tells two camps of one tier apart ("Meadow raiders of Fox Hollow").
 var CAMPS = [
-  { id: 'camp1', kind: 'camp', lvl: 1, zone: 'woods', type: 'hunt', threat: 1, map: [21, 72] },
-  { id: 'camp2', kind: 'camp', lvl: 2, zone: 'woods', type: 'rescue', threat: 1, map: [29, 51] },
-  { id: 'camp3', kind: 'camp', lvl: 3, zone: 'woods', type: 'purge', threat: 2, map: [14, 37] },
-  { id: 'camp4', kind: 'camp', lvl: 4, zone: 'woods', type: 'hunt', threat: 2, map: [33, 31] },
+  { id: 'camp1', kind: 'camp', lvl: 1, zone: 'woods', type: 'hunt', threat: 1, map: [21, 72], place: 'Fox Hollow' },
+  { id: 'camp2', kind: 'camp', lvl: 2, zone: 'woods', type: 'rescue', threat: 1, map: [29, 51], place: 'The Old Mill' },
+  { id: 'camp3', kind: 'camp', lvl: 3, zone: 'woods', type: 'purge', threat: 2, map: [14, 37], place: 'Bramble Ridge' },
+  { id: 'camp4', kind: 'camp', lvl: 4, zone: 'woods', type: 'hunt', threat: 2, map: [33, 31], place: 'Stag Crossing' },
   { id: 'lair_tusker', kind: 'lair', lvl: 5, zone: 'woods', type: 'boss', threat: 3, map: [31, 12], after: 'camp4' },
-  { id: 'camp5', kind: 'camp', lvl: 5, zone: 'marsh', type: 'rescue', threat: 2, map: [51, 66] },
-  { id: 'camp6', kind: 'camp', lvl: 6, zone: 'marsh', type: 'hunt', threat: 3, map: [62, 40] },
+  { id: 'camp5', kind: 'camp', lvl: 5, zone: 'marsh', type: 'rescue', threat: 2, map: [51, 66], place: 'Reed Ford' },
+  { id: 'camp6', kind: 'camp', lvl: 6, zone: 'marsh', type: 'hunt', threat: 3, map: [62, 40], place: 'The Sunken Causeway' },
   { id: 'lair_snapper', kind: 'lair', lvl: 7, zone: 'marsh', type: 'boss', threat: 4, map: [54, 16], after: 'camp6' },
-  { id: 'camp7', kind: 'camp', lvl: 7, zone: 'shard', type: 'purge', threat: 3, map: [80, 68] },
-  { id: 'camp8', kind: 'camp', lvl: 8, zone: 'shard', type: 'rescue', threat: 4, map: [90, 42] },
+  { id: 'camp7', kind: 'camp', lvl: 7, zone: 'shard', type: 'purge', threat: 3, map: [80, 68], place: 'Glass Hollow' },
+  { id: 'camp8', kind: 'camp', lvl: 8, zone: 'shard', type: 'rescue', threat: 4, map: [90, 42], place: 'The Shattered Gate' },
   { id: 'lair_golem', kind: 'lair', lvl: 9, zone: 'shard', type: 'boss', threat: 5, map: [84, 16], after: 'camp8' },
 ];
 // The outpost on the map sheet and the lands' bands (left edge in %).
@@ -1953,7 +1957,8 @@ var TROOPS = {
     carry: 12,
     cost: 18,
     line: 'A squad of only riders marches twice as fast. They carry the most.',
-    fp: '12 scrap each comes home with them. An all-rider squad shortens the hold-out.',
+    // {carry} is filled in with the carry of the current tier (TROOPS.cav.carry x tierK)
+    fp: 'Each brings {carry} scrap home. An all-rider squad shortens the hold-out.',
   },
 };
 var TROOP_ORDER = ['inf', 'arc', 'cav'];
@@ -2038,7 +2043,7 @@ var OUTPOST_UNLOCKS = [
   {
     at: 4,
     what: 'forge',
-    say: 'The shard forge is lit. Shards make you tougher for good.',
+    say: 'The shard forge is lit. Scrap and shards make you tougher for good.',
   },
 ];
 var FRESH_SAVE = {

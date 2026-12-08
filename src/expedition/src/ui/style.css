@@ -319,17 +319,26 @@ input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 30px;
 .gifts .it .ic { width: 46px; height: 46px; display: block; margin: 0 auto 4px; }
 @keyframes lootIn { from { transform: translateY(20px) scale(.3); opacity: 0; } }
 
-/* login: the navy page of the Chainers Farm site with its heavy white title */
-#login { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; background: rgba(52, 60, 109, .78); pointer-events: auto; transition: opacity .5s; }
+/* login: the "Field paper" of the menus (menus.css): cream paper in a dark bark-brown frame, 2 px ink border, a hard
+   shadow without blur, corners of 8 px at most; the title in the dark band the stations use */
+#login { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; background: rgba(14, 9, 5, .82); pointer-events: auto; transition: opacity .45s; font-family: 'Geologica', 'Trebuchet MS', system-ui, sans-serif; }
 #login.out { opacity: 0; pointer-events: none; }
-#login .box { background: var(--paper); border-radius: 30px; padding: 26px 30px 24px; width: min(440px, 92vw); text-align: center; box-shadow: 0 0 0 6px var(--edge), 0 14px 0 0 rgba(20, 24, 60, .5); animation: celeb .6s var(--ease-soft); }
+#login .box { background: var(--paper); border: 2px solid var(--ink); border-radius: 8px; padding: 0 28px 22px; width: min(440px, 92vw); text-align: center; box-shadow: 0 6px 0 #0b0704; overflow: hidden; animation: celeb .6s var(--ease-soft); }
 .logo { font-weight: 900; font-size: 42px; letter-spacing: .01em; color: var(--navy); line-height: .98; text-transform: uppercase; }
 .logo small { display: block; font-size: 20px; color: var(--alert); letter-spacing: .3em; margin-top: 8px; }
-#login .name { margin: 18px 0 10px; display: flex; gap: 8px; align-items: center; background: #fff; border-radius: 16px; box-shadow: inset 0 0 0 3px var(--line); padding: 6px 6px 6px 16px; }
+#login .logo { margin: 0 -28px; padding: 22px 24px 18px; background: #241a11; color: var(--paper); border-bottom: 2px solid var(--ink); }
+#login .logo small { color: var(--amber); }
+#login .name { margin: 18px 0 10px; display: flex; gap: 8px; align-items: center; background: #fff; border-radius: 4px; border: 2px solid var(--ink); box-shadow: none; padding: 6px 6px 6px 14px; }
 #login .name b { flex: 1; text-align: left; font-weight: 900; font-size: 19px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; }
 #login .saved { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; margin-top: 12px; }
+#login .btn { border: 2px solid var(--ink); border-radius: 4px; text-transform: uppercase; letter-spacing: .06em; box-shadow: 0 4px 0 #0b0704; }
+#login .btn:active { transform: translateY(3px); box-shadow: 0 1px 0 #0b0704; }
+#login .btn.ghost { background: var(--paper-2, #f6ebcb); box-shadow: 0 3px 0 #0b0704; }
+#login .btn.green { box-shadow: 0 4px 0 var(--olive-d); }
+#login .bar { border-radius: 2px; border: 2px solid var(--ink); height: 12px; }
 #loading { margin-top: 14px; }
 #loading .bar { height: 14px; border-radius: 7px; }
+#login #loading .bar { border-radius: 2px; }
 .tiny { font-size: 12px; color: var(--ink-2); margin-top: 12px; line-height: 1.4; font-weight: 500; }
 
 @media (max-width: 1560px) {
