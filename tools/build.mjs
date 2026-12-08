@@ -147,7 +147,7 @@ const BUNDLED = {
   expedition: {
     title: 'Chainers Expedition · Chainers Demos',
     ogTitle: 'Chainers Expedition',
-    desc: 'A first-person roguelite. Gear up at the outpost, take a job from the board and ride out alone or with a squad of Chainers: hunt beasts across three lands, find shrines and caches, pick a perk every level, light the beacon and hold out until the wagon comes. Seven guns to buy, upgrade and tune. A prototype for mouse and keyboard.',
+    desc: 'A first-person roguelite and the ground-level side of Chainers City\'s expeditions: pick a beast camp on the world map, take City\'s heroes and troops, and fight it out yourself across three lands with seven heavy guns. Beasts telegraph their attacks and break apart when they fall; hold the beacon, bring the wounded to the field hospital and Relics to the Reward Pool. A prototype for mouse and keyboard.',
     theme: '#343c6d',
   },
 };
