@@ -95,6 +95,41 @@ function texelsOf(engine, name) {
   texelCache.set(name, data);
   return data;
 }
+// The flat ground around the island: a square of half size `half`, or, with `hole` > 0, a square
+// frame that leaves |x|, |z| < hole open so it can never cover a height field inside it.
+// UVs span 0..1 over the full square either way, so the tiled texture lines up.
+function outerGeometry(half, hole) {
+  const ring = hole > 0 ? [half, hole] : [half],
+    positions = [],
+    uvs = [],
+    normals = [],
+    indices = [];
+  for (const h of ring) {
+    for (const [x, z] of [
+      [-h, -h],
+      [h, -h],
+      [h, h],
+      [-h, h],
+    ]) {
+      positions.push(x, 0, z);
+      normals.push(0, 1, 0);
+      uvs.push((x + half) / (2 * half), (z + half) / (2 * half));
+    }
+  }
+  if (hole > 0) {
+    // outer corners 0-3, inner corners 4-7; one quad per side, wound to face up
+    for (let side = 0; side < 4; side++) {
+      const a = side,
+        b = (side + 1) % 4,
+        c = 4 + b,
+        d = 4 + side;
+      indices.push(a, c, b, a, d, c);
+    }
+  } else {
+    indices.push(0, 2, 1, 0, 3, 2);
+  }
+  return { positions, normals, uvs, indices };
+}
 class Island {
   constructor(engine, opts) {
     this.engine = engine;
@@ -165,11 +200,11 @@ class Island {
     });
     this._outerName = 'floor';
     const om = new pc.Mesh(dev),
-      oh = OUTER / 2;
-    om.setPositions([-oh, 0, -oh, oh, 0, -oh, oh, 0, oh, -oh, 0, oh]);
-    om.setNormals([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]);
-    om.setUvs(0, [0, 0, 1, 0, 1, 1, 0, 1]);
-    om.setIndices(new Uint16Array([0, 2, 1, 0, 3, 2]));
+      outerQuad = outerGeometry(OUTER / 2, opts.outerHole || 0);
+    om.setPositions(outerQuad.positions);
+    om.setNormals(outerQuad.normals);
+    om.setUvs(0, outerQuad.uvs);
+    om.setIndices(new Uint16Array(outerQuad.indices));
     om.update(pc.PRIMITIVE_TRIANGLES);
     const outer = ent('outer');
     outer.addComponent('render', {
@@ -177,7 +212,7 @@ class Island {
       castShadows: false,
       receiveShadows: true,
     });
-    outer.setLocalPosition(0, -0.04, 0);
+    outer.setLocalPosition(0, opts.outerY ?? -0.04, 0);
     this.root.addChild(outer);
     this._t = 0;
     engine.onUpdate((dt) => {

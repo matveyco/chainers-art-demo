@@ -80,6 +80,8 @@ class Game {
     this.player.radius = PLAYER.radius;
     this.player.height = PLAYER.height;
     this.player.isPlayer = true;
+    // beasts block the player's body
+    this.player.beasts = this.mobs;
     Object.defineProperty(this.player, 'alive', {
       get() {
         return !this.dead;

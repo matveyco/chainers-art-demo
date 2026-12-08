@@ -52,7 +52,7 @@ var PROP_COLLIDERS = {
   fp_barrel_boom: ['cyl', 0.42, 1.15, 'metal'],
   fp_cover_logs: ['box', 'wood', 1],
   fp_cover_stone: ['box', 'stone', 1],
-  fp_den: ['box', 'stone', 0.8],
+  fp_den: ['box', 'stone', 0.95],
   fp_cage: ['box', 'wood', 1],
   fp_beacon: ['cyl', 0.55, 4.2, 'metal'],
   fp_chest: ['box', 'wood', 1],
@@ -206,12 +206,13 @@ class Level {
     }
     let solid;
     if (collider[0] === 'cyl') {
+      const r = collider[1] * scale;
       solid = {
         kind: 'cyl',
         x: x,
         z: z,
-        r: collider[1] * scale,
-        y0: y - 0.5,
+        r: r,
+        y0: this._bottom(x, z, r, r, 1, 0, y, opts),
         y1: y + collider[2] * scale * (opts.tall || 1),
         surf: collider[3],
         walk: collider[2] * scale < 2.4,
@@ -235,16 +236,34 @@ class Level {
         hz: aabb.halfExtents.z * scale * shrink,
         c: cos,
         s: -sin,
-        y0: y - 0.5,
         y1: y + (aabb.center.y + aabb.halfExtents.y) * scale * (shrink < 1 ? 0.92 : 1),
         surf: collider[1],
       };
+      solid.y0 = this._bottom(solid.x, solid.z, solid.hx, solid.hz, cos, -sin, y, opts);
       solid.walk = solid.y1 - y < 3.2;
     }
+    // blocks line of sight when it stands more than 0.8 m above its base (as before y0 followed
+    // the slope)
+    solid.sight = solid.y1 - y > 0.8;
     solid.ref = opts.ref || null;
     solid.model = model;
     solid.e = entity;
     return this.solids.add(solid);
+  }
+  // Bottom of a collider: 0.5 m under the lowest ground below its footprint (centre, corners and
+  // edge midpoints), so on a slope nothing can pass under its downhill side.
+  _bottom(x, z, hx, hz, cos, sin, baseY, opts) {
+    let low = baseY;
+    if (opts.ground !== false) {
+      for (let i = -1; i <= 1; i++) {
+        for (let j = -1; j <= 1; j++) {
+          const lx = i * hx,
+            lz = j * hz;
+          low = Math.min(low, this.terrain.heightAt(x + lx * cos - lz * sin, z + lx * sin + lz * cos) + (opts.y || 0));
+        }
+      }
+    }
+    return low - 0.5;
   }
   collect(root) {
     const anim = this.anim;

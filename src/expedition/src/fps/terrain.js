@@ -6,10 +6,23 @@ var TILE = 2;
 var HALF = (GRID * TILE) / 2;
 var PLAY_RADIUS = 102;
 var CHUNK_TILES = 32;
+// The island's flat `outer` ground quad continues the floor beyond the map. It used to be a full
+// 760 m quad at y = -0.04 that covered every hollow of the height field ("I go underground"). It
+// is now a frame that starts 1 m inside the map edge, where the height field is >= 0, and sits
+// below the lowest ground the edge can have.
+var OUTER_PLANE = {
+  y: -0.1,
+  hole: HALF - 1,
+};
+// Dry ground never goes below this; water beds (-0.42) are carved afterwards.
+var SOFT_FLOOR = 0.3;
 var smoothstep = (edge0, edge1, value) => {
   const amount = clamp((value - edge0) / (edge1 - edge0), 0, 1);
   return amount * amount * (3 - 2 * amount);
 };
+// Leaves heights above 1 m alone and bends lower ones toward SOFT_FLOOR with matching value and
+// slope at 1 m, so hollows become shallow bowls instead of flat cuts.
+var softFloor = (height) => (height >= 1 ? height : SOFT_FLOOR + (1 - SOFT_FLOOR) * Math.exp((height - 1) / (1 - SOFT_FLOOR)));
 class Terrain {
   constructor(engine) {
     this.engine = engine;
@@ -20,6 +33,8 @@ class Terrain {
       grid: GRID,
       margin: 0,
       seed: 1,
+      outerY: OUTER_PLANE.y,
+      outerHole: OUTER_PLANE.hole,
     });
     const ground = this.island.root.findByName('ground');
     if (ground) {
@@ -76,12 +91,13 @@ class Terrain {
       waterAmount = opts.water || 0;
     this.water = new Uint8Array(GRID * GRID);
     const rawHeight = (worldX, worldZ) => {
-        let height =
+        let height = softFloor(
             ((sampleNoise(noiseLarge, worldX, worldZ) - 0.5) * 6.4 +
               (sampleNoise(noiseMid, worldX, worldZ) - 0.5) * 2.6 +
               (sampleNoise(noiseFine, worldX, worldZ) - 0.5) * 0.7) *
               rough +
-            1.6,
+              1.6,
+          ),
           dist = Math.hypot(worldX, worldZ);
         if (dist > PLAY_RADIUS - 8) {
           height +=
@@ -315,4 +331,4 @@ function distToSegment(px, pz, ax, az, bx, bz) {
   const along = segmentParam(px, pz, ax, az, bx, bz);
   return Math.hypot(px - (ax + (bx - ax) * along), pz - (az + (bz - az) * along));
 }
-export { Terrain, HALF, GRID, TILE, distToSegment, PLAY_RADIUS };
+export { Terrain, HALF, GRID, TILE, distToSegment, PLAY_RADIUS, OUTER_PLANE };

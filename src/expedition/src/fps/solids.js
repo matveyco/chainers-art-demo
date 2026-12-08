@@ -6,6 +6,7 @@ class CollisionWorld {
     this.cells = new Array(this.n * this.n);
     this.all = /* @__PURE__ */ new Set();
     this._stamp = 1;
+    this.floorSolid = null;
     this._hit = {
       t: 0,
       x: 0,
@@ -93,13 +94,21 @@ class CollisionWorld {
       }
     }
   }
-  floor(x, z, y, stepUp = 0.5, radius = 0.2) {
-    let top = this.heightAt(x, z);
+  // Highest walkable top under (x, z) that is at most `stepUp` above `y`, else the terrain.
+  // The player passes the feet height from before its vertical move, which makes the test swept:
+  // every top it fell past this step qualifies. With `anyTop`, tops of non-walkable solids count
+  // too, but only from above (top <= y): something to land on and slip off, never to step onto.
+  // The chosen solid is left in `floorSolid`.
+  floor(x, z, y, stepUp = 0.5, radius = 0.2, anyTop = false) {
+    let top = this.heightAt(x, z),
+      found = null;
     this.near(x, z, radius + 0.1, (solid) => {
-      if (!solid.walk || solid.y1 <= top || solid.y1 > y + stepUp) return;
+      if (solid.y1 <= top || solid.y1 > y + (solid.walk ? stepUp : 0)) return;
+      if (!solid.walk && !anyTop) return;
       if (solid.kind === 'cyl') {
         if ((x - solid.x) ** 2 + (z - solid.z) ** 2 <= (solid.r + radius * 0.5) ** 2) {
           top = solid.y1;
+          found = solid;
         }
       } else {
         const relX = x - solid.x,
@@ -108,17 +117,28 @@ class CollisionWorld {
           localZ = -relX * solid.s + relZ * solid.c;
         if (Math.abs(localX) <= solid.hx + radius * 0.5 && Math.abs(localZ) <= solid.hz + radius * 0.5) {
           top = solid.y1;
+          found = solid;
         }
       }
     });
+    this.floorSolid = found;
     return top;
   }
+  // Pushes a vertical cylinder out of solids, horizontally. Walkable solids whose top is within
+  // `step` of the feet are left alone (floor() steps onto them, with the same threshold).
+  // Non-walkable ones block unless they are entirely below the feet: they are never "air".
+  // `contact` (optional) gets the last push in nx/nz/solid and every push normal in
+  // normals[0..2*count).
   resolve(pos, radius, baseY, height, step = 0.5, contact = null) {
     let moved = false;
+    if (contact) {
+      contact.count = 0;
+      contact.normals || (contact.normals = []);
+    }
     for (let pass = 0; pass < 2; pass++) {
       let pushed = false;
       this.near(pos.x, pos.z, radius + 0.1, (solid) => {
-        if (solid.pass || solid.y1 <= baseY + step || solid.y0 >= baseY + height) {
+        if (solid.pass || solid.y1 <= baseY + (solid.walk === false ? 0 : step) || solid.y0 >= baseY + height) {
           return;
         }
         let pushX = 0,
@@ -131,9 +151,15 @@ class CollisionWorld {
           if (distSq >= reach * reach) {
             return;
           }
-          const dist = Math.sqrt(distSq) || 1e-4;
-          pushX = (relX / dist) * (reach - dist);
-          pushZ = (relZ / dist) * (reach - dist);
+          const dist = Math.sqrt(distSq);
+          if (dist < 1e-4) {
+            // dead centre: any direction is fine, but it must not be zero
+            pushX = reach;
+            pushZ = 0;
+          } else {
+            pushX = (relX / dist) * (reach - dist);
+            pushZ = (relZ / dist) * (reach - dist);
+          }
         } else {
           let relX = pos.x - solid.x,
             relZ = pos.z - solid.z,
@@ -176,6 +202,11 @@ class CollisionWorld {
           contact.nx = pushX / len;
           contact.nz = pushZ / len;
           contact.solid = solid;
+          if (contact.count < 8) {
+            contact.normals[contact.count * 2] = contact.nx;
+            contact.normals[contact.count * 2 + 1] = contact.nz;
+            contact.count++;
+          }
         }
       });
       if (!pushed) break;
