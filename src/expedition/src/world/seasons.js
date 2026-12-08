@@ -156,6 +156,44 @@ void getAlbedo() {${ALBEDO}
 	#endif
 }
 `;
+// The ground's water. uWaterMurk 0: the water texture times the tint (the outpost's clear blue). 1: only the
+// texture's ripple brightness is kept and the tint gives the colour, so a land can have muddy water from the
+// blue texture; uWaterScum > 0 adds still patches of floating scum, fixed in the world while the ripples move.
+var WATER_DIFFUSE = `
+uniform vec3 material_diffuse;
+uniform float uWaterMurk;
+uniform float uWaterScum;
+uniform vec3 uWaterScumCol;
+float waterHash(vec2 p) {
+	vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+	q += dot(q, q.yzx + 33.33);
+	return fract((q.x + q.y) * q.z);
+}
+float waterNoise(vec2 p) {
+	vec2 i = floor(p), f = fract(p);
+	f = f * f * (3.0 - 2.0 * f);
+	return mix(mix(waterHash(i), waterHash(i + vec2(1.0, 0.0)), f.x), mix(waterHash(i + vec2(0.0, 1.0)), waterHash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+void getAlbedo() {
+	dAlbedo = material_diffuse.rgb;
+	#ifdef STD_DIFFUSE_TEXTURE
+		vec3 tex = {STD_DIFFUSE_TEXTURE_DECODE}(texture2DBias({STD_DIFFUSE_TEXTURE_NAME}, {STD_DIFFUSE_TEXTURE_UV}, {STD_TEXTURE_BIAS})).{STD_DIFFUSE_TEXTURE_CHANNEL};
+		float ripple = dot(tex, vec3(0.299, 0.587, 0.114));
+		dAlbedo *= mix(tex, vec3(0.3 + ripple * 2.2), uWaterMurk);
+	#endif
+	#ifdef LIT_NEEDS_NORMAL
+	if (uWaterScum > 0.002) {
+		// 8 chunky pixels per metre like the ground; soft blobs a few metres wide, ragged at the edge
+		vec2 cell = floor(vPositionW.xz * 8.0);
+		float blob = waterNoise(vPositionW.xz * 0.32 + 5.1) * 0.75 + waterNoise(vPositionW.xz * 1.1) * 0.25;
+		float m = step(1.0 - uWaterScum, blob - waterHash(cell) * 0.12);
+		dAlbedo = mix(dAlbedo, uWaterScumCol * (0.85 + waterHash(cell + 11.0) * 0.3), m);
+	}
+	#endif
+}
+`;
+// the island's own glow on open water (world/island.js)
+var WATER_GLOW = '#2a6590';
 var NO_SNOW = /^(emit|emis|exp_emit|exp_crystal|flame|lamp|eth_|plus_gold|glass)/;
 var TUFT = {
   '#b8742c': 0,
@@ -213,14 +251,18 @@ class WeatherParticles {
       return;
     }
     this.kind = kind;
+    // `alpha` (optional): the flakes are see-through, one material per colour and alpha so they vary.
     const c = (this.cfg = WEATHER_KINDS[kind] || null),
       eng = this.engine,
       mats = c
-        ? c.colors.map((hex) =>
-            eng.flatMaterial(hex, {
-              emissive: hex,
-              intensity: c.glow,
-            }),
+        ? c.colors.flatMap((hex) =>
+            (c.alpha || [void 0]).map((opacity) =>
+              eng.flatMaterial(hex, {
+                emissive: hex,
+                intensity: c.glow,
+                ...(opacity !== void 0 ? { opacity } : {}),
+              }),
+            ),
           )
         : [];
     this.items.forEach((it, i) => {
@@ -383,6 +425,12 @@ class SeasonController {
       snowCol: lin(d.snowColor || SNOW.color),
       snowShade: lin(d.snowShade || SNOW.shade),
       water: hexToRgb01(d.waterTint || '#ffffff'),
+      waterMurk: d.waterMurk || 0,
+      // the open water's glow: the outpost's blue, or a land's sky and fog lying on it as a dull reflection
+      waterGlow: hexToRgb01(d.waterGlow || WATER_GLOW),
+      waterGlowI: d.waterGlowI ?? 0.16,
+      waterScum: d.waterScum || 0,
+      waterScumCol: lin(d.waterScumColor || '#5e6a34'),
       fog: d.fog ? d.fog.slice() : null,
       // the camera grade, flat (see FpsEngine.setGrade for the order)
       grade: [
@@ -414,6 +462,11 @@ class SeasonController {
       snowCol: mixN(a.snowCol, b.snowCol, e),
       snowShade: mixN(a.snowShade, b.snowShade, e),
       water: mixN(a.water, b.water, e),
+      waterMurk: lerp2(a.waterMurk, b.waterMurk, e),
+      waterGlow: mixN(a.waterGlow, b.waterGlow, e),
+      waterGlowI: lerp2(a.waterGlowI, b.waterGlowI, e),
+      waterScum: lerp2(a.waterScum, b.waterScum, e),
+      waterScumCol: mixN(a.waterScumCol, b.waterScumCol, e),
       fog: a.fog && b.fog ? mixN(a.fog, b.fog, e) : b.fog,
       grade: mixN(a.grade, b.grade, e),
       amb: mixN(a.amb, b.amb, e),
@@ -470,9 +523,13 @@ class SeasonController {
       const w = isl.mats && isl.mats.water;
       if (w) {
         w.diffuse.set(s.water[0], s.water[1], s.water[2]);
+        this._waterLook(isl, s);
         w.update();
       }
     }
+    this._set('uWaterMurk', s.waterMurk);
+    this._set('uWaterScum', s.waterScum);
+    this._set('uWaterScumCol', s.waterScumCol);
     this._set('uSnow', s.snow);
     this._set('uLeafSnow', s.leafSnow);
     this._set('uSnowCol', s.snowCol);
@@ -489,6 +546,30 @@ class SeasonController {
       m.diffuse.set(s.tuft[i * 3], s.tuft[i * 3 + 1], s.tuft[i * 3 + 2]);
       m.update();
     }
+  }
+  // The island's water material takes the murk/scum albedo once, and the look's glow while it is not ice (the
+  // island sets the ice's own glow, and its blue again whenever it re-dresses the water; _update puts it back).
+  // Returns true when the material changed.
+  _waterLook(isl, s) {
+    const w = isl.mats.water;
+    let changed = false;
+    if (!w._murk) {
+      w._murk = true;
+      w.getShaderChunks(pc.SHADERLANGUAGE_GLSL).set('diffusePS', WATER_DIFFUSE);
+      w.shaderChunksVersion = pc.CHUNKAPI_2_8 || '2.8';
+      changed = true;
+    }
+    if (isl.frozen) {
+      return changed;
+    }
+    const g = s.waterGlow,
+      e = w.emissive;
+    if (Math.abs(e.r - g[0]) > 1e-4 || Math.abs(e.g - g[1]) > 1e-4 || Math.abs(e.b - g[2]) > 1e-4 || Math.abs(w.emissiveIntensity - s.waterGlowI) > 1e-4) {
+      w.emissive = new pc.Color(g[0], g[1], g[2]);
+      w.emissiveIntensity = s.waterGlowI;
+      changed = true;
+    }
+    return changed;
   }
   // The first-person gun and hands get back the light a look takes away from the outpost's evening (`autumn`):
   // the sun's and the ambient's loss in brightness, as a fill from in front tinted a quarter towards the sun.
@@ -578,6 +659,11 @@ class SeasonController {
       }
       if (k <= 0) {
         this.fading = false;
+      }
+    }
+    for (const isl of this.engine.islands) {
+      if (isl.mats && isl.mats.water && this._waterLook(isl, this.cur)) {
+        isl.mats.water.update();
       }
     }
     this.weather.update(dt, t);

@@ -351,8 +351,14 @@ SEASONS.greenmarsh = land('summer', {
     shadows: [-0.01, 0.012, 0.01],
     highlights: [0, 0.005, 0.005],
   },
-  // multiplies the water texture: the bright blue goes cold, dark slate-green
-  waterTint: '#5a7258',
+  // Murky olive-brown water: the blue texture gives only its ripples (waterMurk), the tint the colour; the
+  // grey-green sky and fog lie on it as a dull reflection (waterGlow, the fog colour), with still patches of scum.
+  waterTint: '#6e5632',
+  waterMurk: 1,
+  waterGlow: '#9ba896',
+  waterGlowI: 0.2,
+  waterScum: 0.38,
+  waterScumColor: '#8e9a46',
   weather: 'murk',
   wind: 0.25,
 });
@@ -434,16 +440,18 @@ var WEATHER_KINDS = {
     spin: 0,
     glow: 0.45,
   },
-  // Shardfall at dusk: the same snow, lit by nothing but the sky (white glowing flakes read as stars there).
+  // Shardfall at dusk: small white and pale-blue flakes, see-through, a little lit from within so the dusk does
+  // not turn them into grey dust (more glow, or bigger, and they read as stars).
   dusksnow: {
-    count: 120,
-    colors: ['#b9c3da', '#a6b1cc'],
-    size: [0.12, 0.22],
+    count: 140,
+    colors: ['#f4f7ff', '#d6e2fa'],
+    alpha: [0.55, 0.85],
+    size: [0.045, 0.1],
     flat: false,
-    fall: [1.2, 2.2],
+    fall: [1.1, 2],
     drift: 0.6,
     spin: 0,
-    glow: 0.12,
+    glow: 0.5,
   },
 };
 export { SNOW, GRADE, WEATHER_KINDS, DEFAULT_SEASON, SEASONS };
