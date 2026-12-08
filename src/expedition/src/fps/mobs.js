@@ -79,6 +79,8 @@ var KNOCK_HIT = 4;
 var KNOCK_OVER = 4.5;
 // Pack and summon beasts climb out of the ground for this long (hittable all the while).
 var SPAWN_RISE = 0.45;
+// Hit flash: the struck part's soft additive lift (emissive intensity), how long, and how often.
+var HIT_FLASH = { glow: 0.3, time: 0.035, every: 0.12 };
 var CORPSE_TUMBLE = 1.05;
 var CORPSE_SINK = 0.7;
 var BOSS_DEATH = 2.4;
@@ -477,21 +479,24 @@ class Mobs {
     this.stamp = 1;
     this.baker = new MobBaker(engine);
   }
-  _flashMat(color) {
-    if (this._flashMats[color]) {
-      return this._flashMats[color];
+  // Additive overlays. Tells (a bite's hot flash, fuses, quills) are strong; hit flashes are a
+  // soft lift (HIT_FLASH.glow) that keeps the beast's shading and form.
+  _flashMat(color, soft = false) {
+    const key = soft ? color + '_hit' : color;
+    if (this._flashMats[key]) {
+      return this._flashMats[key];
     }
     const mat = new pc.StandardMaterial();
     mat.useLighting = false;
     mat.useFog = false;
     mat.diffuse = new pc.Color(0, 0, 0);
     mat.emissive = new pc.Color().fromString(color);
-    mat.emissiveIntensity = 1.6;
+    mat.emissiveIntensity = soft ? HIT_FLASH.glow : 1.6;
     mat.blendType = pc.BLEND_ADDITIVE;
     mat.depthWrite = false;
-    mat.opacity = 0.85;
+    mat.opacity = soft ? 0.4 : 0.85;
     mat.update();
-    return (this._flashMats[color] = mat);
+    return (this._flashMats[key] = mat);
   }
   clear() {
     for (const mob of this.list) {
@@ -929,6 +934,8 @@ class Mobs {
   }
   _flashes(mob) {
     mob.flashMis = [];
+    // The overlay of each part node, so a hit can light just the part it struck.
+    mob.flashParts = new Map();
     const mat = this._flashMat('#fff3c4'),
       nodes = [];
     walkTree(mob.model, (node) => {
@@ -956,11 +963,20 @@ class Mobs {
         meshInst.visible = false;
       }
       mob.flashMis.push(...flashMis);
+      mob.flashParts.set(node, flashMis);
     }
   }
-  _flash(mob, color = '#fff3c4', time = 0.07) {
-    const mat = this._flashMat(color);
-    for (const meshInst of mob.flashMis) {
+  // Light the beast (or one part node of it) with an overlay for `time` seconds; `soft` is a hit's
+  // light lift, otherwise a strong tell.
+  _flash(mob, color = '#fff3c4', time = 0.07, node = null, soft = false) {
+    const mat = this._flashMat(color, soft),
+      only = node && mob.flashParts ? mob.flashParts.get(node) : null;
+    if (only) {
+      for (const meshInst of mob.flashMis) {
+        meshInst.visible = false;
+      }
+    }
+    for (const meshInst of only || mob.flashMis) {
       meshInst.material = mat;
       meshInst.visible = true;
     }
@@ -971,6 +987,24 @@ class Mobs {
     for (const meshInst of mob.flashMis) {
       meshInst.visible = false;
     }
+  }
+  // The part node nearest to a point on the beast (the one a shot struck).
+  _partAt(mob, x, y, z) {
+    let best = null,
+      bestD = 1 / 0;
+    const p = [0, 0, 0];
+    for (const vol of mob.parts.vols) {
+      const inv = this._inv(vol.c);
+      p[0] = inv[0] * x + inv[4] * y + inv[8] * z + inv[12];
+      p[1] = inv[1] * x + inv[5] * y + inv[9] * z + inv[13];
+      p[2] = inv[2] * x + inv[6] * y + inv[10] * z + inv[14];
+      const d = pointBoxDist(p, vol.min, vol.max);
+      if (d < bestD) {
+        bestD = d;
+        best = vol.n;
+      }
+    }
+    return best;
   }
   zonePos(mob, zone, out = new pc.Vec3()) {
     return zone.n.getWorldTransform().transformPoint(zone.c, out);
@@ -1245,10 +1279,21 @@ class Mobs {
     }
     const killed = mob.hp <= 0;
     if (!opts.dot) {
-      // At most one hit flash every 0.16 s, so a sprayed beast stays readable instead of staying white.
-      if (killed || !(this.time - mob.flashAt < 0.16)) {
+      // A hit reads through the marker, the number and the puff: the beast keeps its form. Only the
+      // part struck lifts softly for a frame or two (a plate, a sore, or the part nearest the
+      // impact), at most every HIT_FLASH.every s; a kill lights the whole beast.
+      const broke = zone === 'armor' && opts.part && !opts.part.alive;
+      if (killed || broke || !(this.time - mob.flashAt < HIT_FLASH.every)) {
         mob.flashAt = this.time;
-        this._flash(mob, zone === 'armor' ? '#9fd0ee' : crit ? '#ffd75a' : '#fff3c4', crit ? 0.1 : 0.06);
+        const color = zone === 'armor' ? '#9fd0ee' : crit ? '#ffd75a' : '#fff3c4',
+          node = killed || broke
+            ? null
+            : (zone === 'armor' || zone === 'weak') && opts.part && opts.part.n
+              ? opts.part.n
+              : opts.x !== void 0
+                ? this._partAt(mob, opts.x, opts.y, opts.z)
+                : null;
+        this._flash(mob, color, killed || broke ? 0.08 : HIT_FLASH.time, node, true);
       }
       if (opts.x !== void 0 && zone !== 'armor' && !killed) {
         this._spill(mob, opts.x, opts.y, opts.z, crit ? 5 : 3, opts.dx || 0, opts.dz || 0, 0.7);
@@ -1395,6 +1440,8 @@ class Mobs {
   }
   _breakArmor(mob, plate) {
     plate.alive = false;
+    // A plate breaking is an event: the whole beast lights up once.
+    this._flash(mob, '#9fd0ee', 0.08, null, true);
     this.zonePos(mob, plate, _tmpVec);
     plate.n.enabled = false;
     this.fx.burst('plate', _tmpVec.x, _tmpVec.y, _tmpVec.z, 7, 1 + mob.sc * 0.3, {
@@ -1804,6 +1851,7 @@ class Mobs {
   update(dt) {
     this.time += dt;
     this.baker.pulse(0.86 + 0.16 * Math.sin(this.time * 2.6));
+    this.baker.light();
     // Dead beasts leave the list here, never in the middle of someone's loop over it.
     for (let k = this.list.length - 1; k >= 0; k--) {
       const mob = this.list[k];
