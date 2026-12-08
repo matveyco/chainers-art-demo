@@ -42,9 +42,11 @@ class FpsEngine extends EngineBase {
   constructor(canvas) {
     super(canvas);
     const sunLight = this.sun.light;
-    sunLight.shadowDistance = 62;
-    sunLight.numCascades = 3;
-    sunLight.cascadeDistribution = 0.55;
+    // Two cascades over 50 m: a third cascade drew most casters once more, and the shadow passes
+    // were 60-85% of all draw calls (beasts' shadows are budgeted in mobs.js _shadowLod).
+    sunLight.shadowDistance = 50;
+    sunLight.numCascades = 2;
+    sunLight.cascadeDistribution = 0.6;
     sunLight.shadowResolution = 2048;
     sunLight.shadowBias = 0.18;
     sunLight.normalOffsetBias = 0.05;

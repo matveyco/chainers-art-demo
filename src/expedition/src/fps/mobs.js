@@ -113,6 +113,12 @@ var CLAWS_UP = {
   fmob_crab: { l: [-55, 15], r: [-35, -50], jaw: 30 },
 };
 var nextMobId = 1;
+// Shadow budget: every beast's body and head cast; only the SHADOW_FULL nearest beasts within
+// SHADOW_FULL_R m of the camera also cast with their legs, jaw, tail and the rest (each part is a
+// shadow draw in every cascade it touches; a hold-out of 40 beasts spent 2,500 draws on them).
+var SHADOW_FULL = 6;
+var SHADOW_FULL_R = 22;
+var SHADOW_CORE = /^(body|torso|head)$/;
 // The facing a state asks for this frame (one shared buffer, read right after _think's switch).
 var FACE = [0, 0];
 var faceTo = (x, z) => ((FACE[0] = x), (FACE[1] = z), FACE);
@@ -533,6 +539,7 @@ class Mobs {
     entity.setPosition(x, y, z);
     entity.setEulerAngles(0, mob.yaw, 0);
     mob.parts = this._parts(mob);
+    this._shadowParts(mob);
     this._flashes(mob);
     if (rise > 0) {
       this.fx.burst('dust', x, y + 0.2, z, 10, 1 + mob.r * 0.6);
@@ -784,6 +791,50 @@ class Mobs {
       mob.colors = ['#5b5a62', '#37363c'];
     }
     return parts;
+  }
+  // The casting mesh instances of a beast: `core` (the root mesh, body, torso, head) always cast,
+  // `rest` only while the beast is one of the nearest (see _shadowLod). Starts with core only.
+  _shadowParts(mob) {
+    const core = [],
+      rest = [];
+    walkTree(mob.model, (node) => {
+      if (!isMeshNode(node)) return;
+      for (const meshInst of node.render.meshInstances) {
+        if (!meshInst.castShadows || meshInst._glow) continue;
+        (node === mob.model || SHADOW_CORE.test(node.name || '') ? core : rest).push(meshInst);
+        if (node !== mob.model && !SHADOW_CORE.test(node.name || '')) meshInst.castShadows = false;
+      }
+    });
+    // a model with no core part (a placeholder box) keeps everything
+    if (!core.length) {
+      for (const meshInst of rest) meshInst.castShadows = true;
+      rest.length = 0;
+    }
+    mob.shadowRest = rest;
+    mob.shadowFull = false;
+  }
+  _setShadowFull(mob, full) {
+    if (mob.shadowFull === full) return;
+    mob.shadowFull = full;
+    for (const meshInst of mob.shadowRest) meshInst.castShadows = full;
+  }
+  // Picks the beasts that cast full shadows, a few times a second.
+  _shadowLod(dt) {
+    if ((this._shadowT = (this._shadowT || 0) - dt) > 0) return;
+    this._shadowT = 0.2;
+    const cam = this.engine.camera && this.engine.camera.getPosition(),
+      near = this._shadowNear || (this._shadowNear = []);
+    near.length = 0;
+    for (const mob of this.list) {
+      if (!mob.shadowRest || !mob.shadowRest.length) continue;
+      const d2 = cam ? (mob.x - cam.x) ** 2 + (mob.z - cam.z) ** 2 : 0;
+      // a little hysteresis, so a beast on the edge does not flicker
+      mob._shadowD2 = d2 * (mob.shadowFull ? 0.8 : 1);
+      if ((mob.alive || mob.state === 'dying') && mob._shadowD2 < SHADOW_FULL_R * SHADOW_FULL_R) near.push(mob);
+      else this._setShadowFull(mob, false);
+    }
+    near.sort((a, b) => a._shadowD2 - b._shadowD2);
+    for (let i = 0; i < near.length; i++) this._setShadowFull(near[i], i < SHADOW_FULL);
   }
   _flashes(mob) {
     mob.flashMis = [];
@@ -1634,6 +1685,7 @@ class Mobs {
       }
     }
     this._corpses(dt);
+    this._shadowLod(dt);
     this.stamp++;
   }
   // A boss buckles: legs give, wounds burst, the ground shakes; then it breaks apart.

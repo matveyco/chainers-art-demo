@@ -117,6 +117,24 @@ var ZONE_GROUND_KINDS = {
   marsh: ['grass', 'floor', 'dirt'],
   shard: ['dirt', 'stone', 'floor'],
 };
+// A prop that is not batched draws every part on its own, in the shadow passes too (a camp lantern
+// is a dozen parts, a practice target thirty-five). Parts smaller than this (half-extent, m) and
+// glowing parts cast no shadow; their shadows were a third of the outpost's shadow draws.
+var SMALL_CASTER = 0.2;
+function dropSmallCasters(root) {
+  const visit = (node, glow) => {
+    glow = glow || (node.name || '').startsWith('glow_');
+    if (node.render) {
+      for (const meshInst of node.render.meshInstances) {
+        if (!meshInst.castShadows) continue;
+        const half = meshInst.aabb.halfExtents;
+        if (glow || Math.max(half.x, half.y, half.z) < SMALL_CASTER) meshInst.castShadows = false;
+      }
+    }
+    for (const child of node.children) visit(child, glow);
+  };
+  visit(root, false);
+}
 class Level {
   constructor(engine, fx) {
     this.engine = engine;
@@ -191,6 +209,9 @@ class Level {
     entity.setLocalEulerAngles(0, yaw, 0);
     entity.setLocalScale(scale, scale * (opts.tall || 1), scale);
     (opts.parent || this.root).addChild(entity);
+    if (!batched) {
+      dropSmallCasters(entity);
+    }
     if (opts.solid !== false) {
       entity.solid = this._solidFor(entity, model, x, y, z, yaw, scale, opts);
     }
